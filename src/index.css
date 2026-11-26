@@ -1,0 +1,86 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
+@import "tailwindcss";
+@config "../tailwind.config.js";
+
+/* ============================================================
+   Base reset / global tokens
+   ============================================================ */
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-white text-gray-900 font-sans antialiased;
+    font-feature-settings: 'kern' 1, 'liga' 1;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    @apply font-semibold tracking-tight;
+  }
+
+  img {
+    @apply max-w-full;
+  }
+
+  button {
+    @apply cursor-pointer;
+  }
+
+  /* Custom scrollbar */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-gray-100;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply bg-gray-400 rounded-full;
+  }
+}
+
+/* ============================================================
+   Reusable component classes
+   ============================================================ */
+@layer components {
+  .btn-primary {
+    @apply bg-black text-white px-6 py-3 text-sm font-medium tracking-wide uppercase hover:bg-gray-800 transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-secondary {
+    @apply border border-black text-black px-6 py-3 text-sm font-medium tracking-wide uppercase hover:bg-black hover:text-white transition-colors duration-200;
+  }
+
+  .btn-ghost {
+    @apply text-gray-600 px-4 py-2 text-sm hover:text-black transition-colors duration-200;
+  }
+
+  .input-field {
+    @apply w-full border border-gray-300 px-4 py-3 text-sm focus:outline-none focus:border-black transition-colors duration-200;
+  }
+
+  .card-product {
+    @apply relative overflow-hidden cursor-pointer;
+  }
+
+  .badge {
+    @apply inline-flex items-center px-2.5 py-0.5 text-xs font-medium;
+  }
+
+  .badge-new {
+    @apply inline-flex items-center px-2.5 py-0.5 text-xs font-medium bg-black text-white;
+  }
+
+  .badge-sale {
+    @apply inline-flex items-center px-2.5 py-0.5 text-xs font-medium bg-red-600 text-white;
+  }
+
+  .section-title {
+    @apply text-2xl font-bold tracking-tight mb-6;
+  }
+}
