@@ -60,6 +60,12 @@ function TPVProductCard({ product, onFeedback }: ProductCardItemProps) {
   const stock = activeVariant
     ? getVariantStock(product.id, activeVariant.id, activeVariant.stock)
     : 0;
+  const quantityInSale = useTPVStore((s) =>
+    activeVariant
+      ? s.saleItems.find((item) => item.variantId === activeVariant.id)?.quantity ?? 0
+      : 0
+  );
+  const remainingStock = Math.max(0, stock - quantityInSale);
 
   const displayPrice =
     product.onSale && product.salePrice !== undefined
@@ -184,20 +190,20 @@ function TPVProductCard({ product, onFeedback }: ProductCardItemProps) {
       <div className="flex items-center justify-between gap-2">
         <span
           className={`text-[11px] font-medium px-1.5 py-0.5 rounded ${
-            stock <= 0
+            remainingStock <= 0
               ? 'bg-red-50 text-red-600'
-              : stock < 5
+              : remainingStock < 5
               ? 'bg-amber-50 text-amber-700'
               : 'bg-gray-100 text-gray-600'
           }`}
         >
-          {stock <= 0 ? 'Sin stock' : `${stock} uds.`}
+          {remainingStock <= 0 ? 'Sin stock' : `${remainingStock} uds.`}
         </span>
 
         <button
           type="button"
           onClick={handleAdd}
-          disabled={stock <= 0}
+          disabled={remainingStock <= 0}
           className={`flex-1 inline-flex items-center justify-center gap-1 text-xs font-semibold py-1.5 px-2.5 rounded-md transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
             justAdded
               ? 'bg-emerald-600 text-white'
