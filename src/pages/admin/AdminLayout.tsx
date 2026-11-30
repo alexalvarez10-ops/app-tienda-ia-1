@@ -3,7 +3,6 @@ import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
   Package,
-  Tag,
   ClipboardList,
   ShoppingBag,
   Receipt,
@@ -29,7 +28,6 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { label: 'Dashboard',     to: '/admin/dashboard',               matchPath: '/admin/dashboard', icon: LayoutDashboard },
   { label: 'Productos',     to: '/admin/products',                matchPath: '/admin/products',  matchTab: null, icon: Package },
-  { label: 'Categorías',    to: '/admin/products?tab=categories', matchPath: '/admin/products',  matchTab: 'categories', icon: Tag },
   { label: 'Inventario',    to: '/admin/inventory',               matchPath: '/admin/inventory', icon: ClipboardList },
   { label: 'Ventas',        to: '/admin/orders',                  matchPath: '/admin/orders',    matchTab: null, icon: ShoppingBag },
   { label: 'Tickets',       to: '/admin/orders?tab=tickets',      matchPath: '/admin/orders',    matchTab: 'tickets', icon: Receipt },
