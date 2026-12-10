@@ -581,12 +581,12 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         const message =
           code === 'permission-denied'
             ? 'Firebase ha denegado la escritura. El acceso demo no inicia sesión en Firebase; inicia sesión con una cuenta Firebase y revisa las reglas de inventory, sales y tickets.'
+            : code === 'not-found'
+            ? 'No se encuentra Cloud Firestore en el proyecto configurado. Crea la base de datos en Firebase Console y comprueba el ID del proyecto.'
             : code === 'unavailable' || code === 'network-request-failed'
             ? 'No se pudo conectar con Firebase. Comprueba la conexión e inténtalo de nuevo.'
-            : `No se pudo sincronizar el stock con Firebase (${code || (txErr instanceof Error ? txErr.message : 'error desconocido')}). La venta no se ha registrado.`;
-        throw new Error(
-          `${message} La venta no se ha registrado.`
-        );
+            : `No se pudo sincronizar el stock con Firebase (${code || (txErr instanceof Error ? txErr.message : 'error desconocido')}).`;
+        throw new Error(`${message} La venta no se ha registrado.`);
       }
 
       // 4. Mirror Sale, Ticket & Inventory into IndexedDB + local state + cross-tab broadcast

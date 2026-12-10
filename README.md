@@ -22,7 +22,7 @@ Importa este repositorio en Vercel con el preset **Vite**. El directorio de sali
 
 La aplicación está conectada a **Firebase** (proyecto `tpvtienda-98584`) usando:
 - **Firebase App & Analytics** (`src/lib/firebase/client.ts`)
-- **Cloud Firestore** (`src/lib/firebase/firestore.ts`) para sincronizar productos, categorías, inventario, ventas TPV, tickets, pedidos online, configuración, promociones y usuarios (con caché offline en IndexedDB/localStorage).
+- **Cloud Firestore** (`src/lib/firebase/firestore.ts`) para sincronizar productos, categorías, inventario, ventas TPV, tickets, pedidos online, configuración, promociones y usuarios (con caché offline en IndexedDB/localStorage). Hay que crear la base de datos de Firestore en el proyecto configurado antes de usar la sincronización.
 - **Firebase Authentication** (`src/store/authStore.ts`) para iniciar sesión con email y contraseña.
 
 Opcionalmente puedes sobreescribir la configuración mediante variables `VITE_FIREBASE_*` en `.env.local` o en Vercel (ver `.env.example`).
