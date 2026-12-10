@@ -566,7 +566,7 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         fallbackStock: item.maxStock,
       }));
 
-      // 3. Atomic Firestore transaction across all TPVs (with offline fallback)
+      // 3. Commit the stock, sale, and ticket together in Firestore.
       const nextInventoryMap = { ...inventoryMap };
       let updatedInventoryItems: InventoryItem[] | null = null;
 
@@ -577,8 +577,15 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
           throw txErr;
         }
         console.error('[TPVStore] Firestore transaction failed; sale was not recorded:', txErr);
+        const code = (txErr as { code?: string })?.code ?? '';
+        const message =
+          code === 'permission-denied'
+            ? 'Firebase ha denegado la escritura. El acceso demo no inicia sesión en Firebase; inicia sesión con una cuenta Firebase y revisa las reglas de inventory, sales y tickets.'
+            : code === 'unavailable' || code === 'network-request-failed'
+            ? 'No se pudo conectar con Firebase. Comprueba la conexión e inténtalo de nuevo.'
+            : `No se pudo sincronizar el stock con Firebase (${code || (txErr instanceof Error ? txErr.message : 'error desconocido')}). La venta no se ha registrado.`;
         throw new Error(
-          'No se pudo sincronizar el stock con Firebase. La venta no se ha registrado; comprueba la conexión y vuelve a intentarlo.'
+          `${message} La venta no se ha registrado.`
         );
       }
 
