@@ -588,8 +588,7 @@ export function useInventory() {
       const safeStock = Math.max(0, newStock);
       const now = new Date().toISOString();
 
-      // Persist single variant in IndexedDB & Firestore inventory collection
-      // (single source of truth shared in real time across all TPVs & Storefront)
+      // Confirm the shared stock update in Firestore before updating local caches.
       const targetProd = products.find((p) => p.id === productId);
       const targetVar = targetProd?.variants.find((v) => v.id === variantId);
       const existing = inventoryMap[variantId];
@@ -602,18 +601,13 @@ export function useInventory() {
         location: existing?.location ?? 'Tienda Principal',
         lastUpdated: now,
       };
+      await upsertDocument(COLLECTIONS.inventory, variantId, item);
       await inventoryDB.put(item);
       setInventoryMap((prev) => ({ ...prev, [variantId]: item }));
       useCatalogStore.setState((state) => ({
         inventoryMap: { ...state.inventoryMap, [variantId]: item },
       }));
       broadcastInventoryUpdate([item]);
-
-      try {
-        await upsertDocument(COLLECTIONS.inventory, variantId, item);
-      } catch (fbErr) {
-        console.warn('[useInventory] Failed to sync stock to Firestore:', fbErr);
-      }
     },
     [products, inventoryMap]
   );

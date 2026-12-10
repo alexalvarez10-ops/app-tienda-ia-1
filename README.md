@@ -30,6 +30,7 @@ Opcionalmente puedes sobreescribir la configuración mediante variables `VITE_FI
 ## Limitaciones de la demo
 
 - Los cobros son simulados; no se procesan pagos reales.
-- Los datos del TPV, las ventas y el inventario se guardan en el navegador (IndexedDB/localStorage), no se sincronizan entre dispositivos.
+- El stock se comparte en tiempo real entre TPV y dispositivos mediante Cloud Firestore. Para completar una venta, el TPV necesita confirmar la transacción con Firebase; sin conexión o permisos de Firestore, la venta no se registra.
+- Las ventas y los tickets también se guardan en el navegador (IndexedDB) como caché local, además de Firestore.
 - El acceso de demostración permite entrar en el panel sin una autenticación de producción. No uses datos personales ni información real de clientes.
 - Para un uso real se necesita configurar autenticación, persistencia compartida y pagos seguros en un backend.

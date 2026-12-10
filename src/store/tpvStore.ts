@@ -16,9 +16,7 @@ import {
 import { trackEvent } from '@/lib/firebase/client';
 import {
   COLLECTIONS,
-  fetchCollection,
   fetchDocument,
-  upsertDocument,
 } from '@/lib/firebase/firestore';
 import {
   InsufficientStockError,
@@ -189,22 +187,14 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
       for (const item of items) {
         map[item.variantId] = item.stock;
       }
-      set({ inventoryMap: map, inventoryLoaded: true });
+      set((state) => ({
+        inventoryMap: { ...map, ...state.inventoryMap },
+        inventoryLoaded: true,
+      }));
 
-      // Ensure Firestore has all product variants and sync latest inventory
+      // Seed missing variants; the live subscription is the source of remote stock.
       try {
         await seedMissingInventoryFromProducts(useCatalogStore.getState().products);
-        const remoteItems = await fetchCollection<InventoryItem>(COLLECTIONS.inventory);
-        const mergedMap = { ...map };
-        for (const remote of remoteItems) {
-          mergedMap[remote.variantId] = remote.stock;
-          await inventoryDB.put(remote);
-        }
-        set({
-          inventoryMap: mergedMap,
-          inventorySynced: true,
-          syncStatusMessage: null,
-        });
       } catch (fbErr) {
         const code = (fbErr as { code?: string })?.code ?? '';
         const msg =
@@ -586,42 +576,10 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         if (txErr instanceof InsufficientStockError) {
           throw txErr;
         }
-        const errCode = (txErr as { code?: string })?.code ?? '';
-        const isOffline = !navigator.onLine || errCode === 'unavailable';
-        if (!isOffline) {
-          console.warn('[TPVStore] Firestore transaction failed, falling back to local:', txErr);
-        }
-
-        // Local IndexedDB stock check & update fallback
-        for (const item of saleItems) {
-          const invRecord = await inventoryDB.getByVariant(item.variantId);
-          const currentStock = invRecord ? invRecord.stock : item.maxStock;
-          if (currentStock < item.quantity) {
-            throw new Error(
-              `Stock insuficiente para ${item.name} (${item.size}/${item.color}). Disponible: ${currentStock}`
-            );
-          }
-        }
-
-        updatedInventoryItems = [];
-        for (const item of saleItems) {
-          const existingInv = await inventoryDB.getByVariant(item.variantId);
-          const baseStock = existingInv ? existingInv.stock : item.maxStock;
-          const newStock = Math.max(0, baseStock - item.quantity);
-          const invItem: InventoryItem = {
-            productId: item.productId,
-            variantId: item.variantId,
-            sku: existingInv?.sku ?? item.sku,
-            stock: newStock,
-            minStock: existingInv?.minStock ?? 5,
-            location: existingInv?.location ?? 'Tienda Principal',
-            lastUpdated: nowIso,
-          };
-          updatedInventoryItems.push(invItem);
-          void upsertDocument(COLLECTIONS.inventory, item.variantId, invItem).catch(() => {});
-        }
-        void upsertDocument(COLLECTIONS.sales, sale.id, sale).catch(() => {});
-        void upsertDocument(COLLECTIONS.tickets, ticket.id, ticket).catch(() => {});
+        console.error('[TPVStore] Firestore transaction failed; sale was not recorded:', txErr);
+        throw new Error(
+          'No se pudo sincronizar el stock con Firebase. La venta no se ha registrado; comprueba la conexión y vuelve a intentarlo.'
+        );
       }
 
       // 4. Mirror Sale, Ticket & Inventory into IndexedDB + local state + cross-tab broadcast
