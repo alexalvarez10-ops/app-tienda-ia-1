@@ -11,6 +11,10 @@ import {
   subscribeCollection,
   upsertDocument,
 } from '@/lib/firebase/firestore';
+import {
+  broadcastInventoryUpdate,
+  subscribeCrossTabSync,
+} from '@/lib/sync/broadcastSync';
 import type {
   Sale,
   Order,
@@ -412,6 +416,12 @@ export function useSales() {
       );
     });
 
+    const unsubCrossTab = subscribeCrossTabSync((msg) => {
+      if (msg.type === 'sales:updated') {
+        void refresh();
+      }
+    });
+
     const refreshWhenVisible = () => {
       if (document.visibilityState === 'visible') {
         void refresh();
@@ -421,6 +431,7 @@ export function useSales() {
     window.addEventListener('focus', refreshWhenVisible);
     document.addEventListener('visibilitychange', refreshWhenVisible);
     return () => {
+      unsubCrossTab();
       unsubSales();
       unsubOrders();
       unsubTickets();
@@ -523,6 +534,17 @@ export function useInventory() {
 
   useEffect(() => {
     void loadInventory();
+    const unsubCrossTab = subscribeCrossTabSync((msg) => {
+      if (msg.type === 'inventory:updated') {
+        setInventoryMap((prev) => {
+          const next = { ...prev };
+          for (const item of msg.items) {
+            next[item.variantId] = item;
+          }
+          return next;
+        });
+      }
+    });
     const unsubscribe = subscribeCollection<InventoryItem>(
       COLLECTIONS.inventory,
       (remoteItems) => {
@@ -536,7 +558,10 @@ export function useInventory() {
         });
       }
     );
-    return () => unsubscribe();
+    return () => {
+      unsubCrossTab();
+      unsubscribe();
+    };
   }, [loadInventory]);
 
   const rows: InventoryRow[] = products.flatMap((p) =>
@@ -579,6 +604,10 @@ export function useInventory() {
       };
       await inventoryDB.put(item);
       setInventoryMap((prev) => ({ ...prev, [variantId]: item }));
+      useCatalogStore.setState((state) => ({
+        inventoryMap: { ...state.inventoryMap, [variantId]: item },
+      }));
+      broadcastInventoryUpdate([item]);
 
       try {
         await upsertDocument(COLLECTIONS.inventory, variantId, item);

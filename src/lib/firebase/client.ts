@@ -23,7 +23,10 @@ export const auth: Auth = getAuth(app);
 
 function initDb(firebaseApp: FirebaseApp): Firestore {
   try {
-    return initializeFirestore(firebaseApp, { ignoreUndefinedProperties: true });
+    return initializeFirestore(firebaseApp, {
+      ignoreUndefinedProperties: true,
+      experimentalAutoDetectLongPolling: true,
+    });
   } catch {
     // Already initialized (e.g. Vite HMR)
     return getFirestore(firebaseApp);

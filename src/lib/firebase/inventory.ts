@@ -72,13 +72,17 @@ export async function seedMissingInventoryFromProducts(
 }
 
 export function subscribeInventory(
-  onData: (items: InventoryItem[]) => void,
+  onData: (items: InventoryItem[], meta: { fromCache: boolean }) => void,
   onError?: (error: Error) => void
 ): Unsubscribe {
   return onSnapshot(
     collection(db, COLLECTIONS.inventory),
+    { includeMetadataChanges: true },
     (snap) => {
-      onData(snap.docs.map((d) => d.data() as InventoryItem));
+      onData(
+        snap.docs.map((d) => d.data() as InventoryItem),
+        { fromCache: snap.metadata.fromCache }
+      );
     },
     (err) => {
       onError?.(err);

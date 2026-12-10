@@ -7,6 +7,7 @@ import { useTPVStore } from '@/store/tpvStore';
 export default function TPVHeader() {
   const user = useAuthStore((s) => s.user);
   const inventorySynced = useTPVStore((s) => s.inventorySynced);
+  const syncStatusMessage = useTPVStore((s) => s.syncStatusMessage);
   const [now, setNow] = useState(() => new Date());
 
   useEffect(() => {
@@ -48,8 +49,8 @@ export default function TPVHeader() {
         <span
           title={
             inventorySynced
-              ? 'Stock sincronizado en tiempo real entre todos los TPV'
-              : 'Trabajando con caché local de inventario'
+              ? 'Stock sincronizado en tiempo real entre todos los TPV y dispositivos vía Firebase'
+              : syncStatusMessage ?? 'Sincronización instantánea entre pestañas activas'
           }
           className={`hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
             inventorySynced
@@ -62,7 +63,13 @@ export default function TPVHeader() {
           ) : (
             <CloudOff className="w-3 h-3" />
           )}
-          <span>{inventorySynced ? 'Stock compartido' : 'Stock local'}</span>
+          <span>
+            {inventorySynced
+              ? 'Stock compartido'
+              : syncStatusMessage?.includes('Firestore')
+              ? 'Activa Firestore'
+              : 'Sync local'}
+          </span>
         </span>
       </div>
 

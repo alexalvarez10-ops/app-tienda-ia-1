@@ -15,6 +15,7 @@ import {
   seedMissingInventoryFromProducts,
   subscribeInventory,
 } from '@/lib/firebase/inventory';
+import { subscribeCrossTabSync } from '@/lib/sync/broadcastSync';
 import type { Category, InventoryItem, Product } from '@/types';
 
 const LS_PRODUCTS = 'fs_admin_products';
@@ -109,7 +110,20 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
       let unsubProducts: (() => void) | null = null;
       let unsubCategories: (() => void) | null = null;
       let unsubInventory: (() => void) | null = null;
+      let unsubCrossTab: (() => void) | null = null;
       let cancelled = false;
+
+      unsubCrossTab = subscribeCrossTabSync((msg) => {
+        if (msg.type === 'inventory:updated') {
+          set((state) => {
+            const nextMap = { ...state.inventoryMap };
+            for (const item of msg.items) {
+              nextMap[item.variantId] = item;
+            }
+            return { inventoryMap: nextMap };
+          });
+        }
+      });
 
       const init = async () => {
         // Hydrate inventory from local IndexedDB immediately
@@ -172,14 +186,19 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
         );
 
         unsubInventory = subscribeInventory(
-          (remoteItems) => {
-            if (remoteItems.length === 0) return;
-            const nextMap: Record<string, InventoryItem> = {};
+          (remoteItems, meta) => {
+            if (remoteItems.length === 0) {
+              if (!meta.fromCache) {
+                set({ inventorySynced: true, syncError: null });
+              }
+              return;
+            }
+            const nextMap: Record<string, InventoryItem> = { ...get().inventoryMap };
             for (const item of remoteItems) {
               nextMap[item.variantId] = item;
               void inventoryDB.put(item).catch(() => {});
             }
-            set({ inventoryMap: nextMap, inventorySynced: true, syncError: null });
+            set({ inventoryMap: nextMap, inventorySynced: !meta.fromCache, syncError: null });
           },
           (err) => {
             console.warn('[Firebase Catalog] Inventory subscription error:', err);
@@ -192,6 +211,7 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
 
       stopSubscriptions = () => {
         cancelled = true;
+        unsubCrossTab?.();
         unsubProducts?.();
         unsubCategories?.();
         unsubInventory?.();

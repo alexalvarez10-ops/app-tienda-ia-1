@@ -27,6 +27,11 @@ import {
   subscribeInventory,
   type StockCheckItem,
 } from '@/lib/firebase/inventory';
+import {
+  broadcastInventoryUpdate,
+  broadcastSalesUpdate,
+  subscribeCrossTabSync,
+} from '@/lib/sync/broadcastSync';
 import { useCatalogStore } from '@/store/catalogStore';
 import type { InventoryItem } from '@/types';
 
@@ -83,6 +88,7 @@ interface TPVStore {
   inventoryMap: Record<string, number>;
   inventoryLoaded: boolean;
   inventorySynced: boolean;
+  syncStatusMessage: string | null;
 
   // Sale completion state
   lastSale: Sale | null;
@@ -170,6 +176,7 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
   inventoryMap: {},
   inventoryLoaded: false,
   inventorySynced: false,
+  syncStatusMessage: null,
 
   lastSale: null,
   lastTicket: null,
@@ -188,17 +195,26 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
       try {
         await seedMissingInventoryFromProducts(useCatalogStore.getState().products);
         const remoteItems = await fetchCollection<InventoryItem>(COLLECTIONS.inventory);
-        if (remoteItems.length > 0) {
-          const mergedMap = { ...map };
-          for (const remote of remoteItems) {
-            mergedMap[remote.variantId] = remote.stock;
-            await inventoryDB.put(remote);
-          }
-          set({ inventoryMap: mergedMap, inventorySynced: true });
+        const mergedMap = { ...map };
+        for (const remote of remoteItems) {
+          mergedMap[remote.variantId] = remote.stock;
+          await inventoryDB.put(remote);
         }
+        set({
+          inventoryMap: mergedMap,
+          inventorySynced: true,
+          syncStatusMessage: null,
+        });
       } catch (fbErr) {
+        const code = (fbErr as { code?: string })?.code ?? '';
+        const msg =
+          code === 'not-found'
+            ? 'Crea la base Cloud Firestore en Firebase Console para sincronizar entre dispositivos'
+            : code === 'permission-denied'
+            ? 'Permisos de Firestore denegados; revisa las reglas de seguridad'
+            : 'Sin conexión con Firestore; usando sincronización local';
         console.warn('[TPVStore] Firestore inventory sync skipped:', fbErr);
-        set({ inventorySynced: false });
+        set({ inventorySynced: false, syncStatusMessage: msg });
       }
     } catch (err) {
       console.error('[TPVStore] Error loading inventory from IndexedDB:', err);
@@ -209,37 +225,64 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
   startInventorySync: () => {
     void get().loadInventory();
 
-    const unsubscribe = subscribeInventory(
-      (remoteItems) => {
-        if (remoteItems.length === 0) return;
+    const applyInventoryItems = (items: InventoryItem[], fromServer: boolean) => {
+      if (items.length === 0) return;
 
-        const nextMap: Record<string, number> = { ...get().inventoryMap };
-        for (const item of remoteItems) {
-          nextMap[item.variantId] = item.stock;
-          void inventoryDB.put(item).catch(() => {});
+      const nextMap: Record<string, number> = { ...get().inventoryMap };
+      for (const item of items) {
+        nextMap[item.variantId] = item.stock;
+        void inventoryDB.put(item).catch(() => {});
+      }
+
+      // Keep maxStock of active saleItems synchronized with shared stock
+      const updatedSaleItems = get().saleItems.map((si) =>
+        si.variantId in nextMap
+          ? { ...si, maxStock: nextMap[si.variantId] }
+          : si
+      );
+
+      set((state) => ({
+        inventoryMap: nextMap,
+        inventoryLoaded: true,
+        inventorySynced: fromServer ? true : state.inventorySynced,
+        syncStatusMessage: fromServer ? null : state.syncStatusMessage,
+        saleItems: updatedSaleItems,
+      }));
+    };
+
+    const unsubCrossTab = subscribeCrossTabSync((msg) => {
+      if (msg.type === 'inventory:updated') {
+        applyInventoryItems(msg.items, false);
+      }
+    });
+
+    const unsubFirestore = subscribeInventory(
+      (remoteItems, meta) => {
+        if (remoteItems.length === 0) {
+          if (!meta.fromCache) {
+            set({ inventorySynced: true, syncStatusMessage: null });
+          }
+          return;
         }
-
-        // Keep maxStock of active saleItems synchronized with shared Firestore stock
-        const updatedSaleItems = get().saleItems.map((si) =>
-          si.variantId in nextMap
-            ? { ...si, maxStock: nextMap[si.variantId] }
-            : si
-        );
-
-        set({
-          inventoryMap: nextMap,
-          inventoryLoaded: true,
-          inventorySynced: true,
-          saleItems: updatedSaleItems,
-        });
+        applyInventoryItems(remoteItems, !meta.fromCache);
       },
       (err) => {
+        const code = (err as { code?: string })?.code ?? '';
+        const msg =
+          code === 'not-found'
+            ? 'Crea la base Cloud Firestore en Firebase Console para sincronizar entre dispositivos'
+            : code === 'permission-denied'
+            ? 'Permisos de Firestore denegados; revisa las reglas de seguridad'
+            : 'Sin conexión con Firestore; usando sincronización local';
         console.warn('[TPVStore] Real-time inventory subscription error:', err);
-        set({ inventorySynced: false });
+        set({ inventorySynced: false, syncStatusMessage: msg });
       }
     );
 
-    return unsubscribe;
+    return () => {
+      unsubCrossTab();
+      unsubFirestore();
+    };
   },
 
   getVariantStock: (_productId, variantId, fallbackStock) => {
@@ -581,13 +624,24 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         void upsertDocument(COLLECTIONS.tickets, ticket.id, ticket).catch(() => {});
       }
 
-      // 4. Mirror Sale, Ticket & Inventory into IndexedDB + local state
+      // 4. Mirror Sale, Ticket & Inventory into IndexedDB + local state + cross-tab broadcast
       await salesDB.put(sale);
       await ticketsDB.put(ticket);
       for (const invItem of updatedInventoryItems) {
         await inventoryDB.put(invItem);
         nextInventoryMap[invItem.variantId] = invItem.stock;
       }
+
+      // Sync same-tab catalogStore & instant cross-tab BroadcastChannel
+      useCatalogStore.setState((state) => {
+        const nextCatInv = { ...state.inventoryMap };
+        for (const invItem of updatedInventoryItems) {
+          nextCatInv[invItem.variantId] = invItem;
+        }
+        return { inventoryMap: nextCatInv };
+      });
+      broadcastInventoryUpdate(updatedInventoryItems);
+      broadcastSalesUpdate();
 
       trackEvent('purchase', {
         transaction_id: sale.id,

@@ -21,6 +21,11 @@ import {
   commitOnlineOrderTransaction,
   type StockCheckItem,
 } from '@/lib/firebase/inventory';
+import {
+  broadcastInventoryUpdate,
+  broadcastSalesUpdate,
+} from '@/lib/sync/broadcastSync';
+import type { InventoryItem } from '@/types';
 import { showToast } from '@/components/ui/Toast';
 import type { CartItem as CartItemType, Order, PaymentMethod } from '@/types';
 import { CartItem } from '@/components/store/CartItem';
@@ -286,6 +291,15 @@ export default function CheckoutPage() {
         await inventoryDB.put(invItem);
       }
       await ordersDB.put(newOrder);
+      useCatalogStore.setState((state) => {
+        const nextMap = { ...state.inventoryMap };
+        for (const invItem of updatedItems) {
+          nextMap[invItem.variantId] = invItem;
+        }
+        return { inventoryMap: nextMap };
+      });
+      broadcastInventoryUpdate(updatedItems);
+      broadcastSalesUpdate();
       trackEvent('purchase', {
         transaction_id: newOrder.id,
         value: newOrder.total,
@@ -299,6 +313,32 @@ export default function CheckoutPage() {
         return;
       }
       console.warn('[CheckoutPage] Firestore order transaction fallback to local:', err);
+      const localUpdated: InventoryItem[] = [];
+      for (const item of stockCheckItems) {
+        const existingInv = await inventoryDB.getByVariant(item.variantId);
+        const baseStock = existingInv ? existingInv.stock : item.fallbackStock;
+        const nextInv: InventoryItem = {
+          productId: item.productId,
+          variantId: item.variantId,
+          sku: existingInv?.sku ?? item.sku,
+          stock: Math.max(0, baseStock - item.quantity),
+          minStock: existingInv?.minStock ?? 5,
+          location: existingInv?.location ?? 'Tienda Principal',
+          lastUpdated: isoNow,
+        };
+        await inventoryDB.put(nextInv);
+        localUpdated.push(nextInv);
+        void upsertDocument(COLLECTIONS.inventory, item.variantId, nextInv).catch(() => {});
+      }
+      useCatalogStore.setState((state) => {
+        const nextMap = { ...state.inventoryMap };
+        for (const invItem of localUpdated) {
+          nextMap[invItem.variantId] = invItem;
+        }
+        return { inventoryMap: nextMap };
+      });
+      broadcastInventoryUpdate(localUpdated);
+      broadcastSalesUpdate();
       try {
         await ordersDB.put(newOrder);
       } catch (idbErr) {
