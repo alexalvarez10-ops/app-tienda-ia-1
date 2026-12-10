@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { useFavoritesStore } from '@/store/favoritesStore';
-import { products as mockProducts } from '@/data/mockData';
+import { useCatalogStore } from '@/store/catalogStore';
 import type { Product } from '@/types';
 
 /**
@@ -8,6 +8,7 @@ import type { Product } from '@/types';
  */
 export function useFavorites() {
   const items = useFavoritesStore((s) => s.items);
+  const allProducts = useCatalogStore((s) => s.products);
   const addFavorite = useFavoritesStore((s) => s.addFavorite);
   const removeFavorite = useFavoritesStore((s) => s.removeFavorite);
   const isFavorite = useFavoritesStore((s) => s.isFavorite);
@@ -27,8 +28,8 @@ export function useFavorites() {
 
   const favoriteProducts = useMemo<Product[]>(() => {
     const ids = new Set(items.map((i) => i.productId));
-    return mockProducts.filter((p) => ids.has(p.id));
-  }, [items]);
+    return allProducts.filter((p) => ids.has(p.id));
+  }, [items, allProducts]);
 
   return {
     items,

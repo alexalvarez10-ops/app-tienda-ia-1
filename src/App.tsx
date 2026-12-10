@@ -3,6 +3,8 @@ import { useEffect, Suspense, lazy } from 'react';
 import { useCartStore } from '@/store/cartStore';
 import { useFavoritesStore } from '@/store/favoritesStore';
 import { useAuthStore } from '@/store/authStore';
+import { useCatalogStore } from '@/store/catalogStore';
+import { getFirebaseAnalytics } from '@/lib/firebase/client';
 
 // ── Lazy-loaded area roots ──────────────────────────────────
 const StoreLayout   = lazy(() => import('@/pages/store/StoreLayout'));
@@ -43,13 +45,19 @@ export default function App() {
   const loadCart      = useCartStore((s) => s.loadFromDB);
   const loadFavorites = useFavoritesStore((s) => s.loadFromDB);
   const checkSession  = useAuthStore((s) => s.checkSession);
+  const startCatalogSync = useCatalogStore((s) => s.startSync);
 
   useEffect(() => {
-    // Boot: restore persisted state from IndexedDB + check auth session
+    // Boot: initialize Firebase Analytics, sync catalog, restore IndexedDB + auth session
+    void getFirebaseAnalytics();
+    const stopCatalogSync = startCatalogSync();
     void loadCart();
     void loadFavorites();
     void checkSession();
-  }, []);
+    return () => {
+      stopCatalogSync();
+    };
+  }, [loadCart, loadFavorites, checkSession, startCatalogSync]);
 
   return (
     <BrowserRouter>

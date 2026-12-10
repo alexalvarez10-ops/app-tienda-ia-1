@@ -1,9 +1,17 @@
 import { useState, useEffect, useCallback } from 'react';
-import { products as initialProducts, categories as initialCategories } from '@/data/mockData';
 import { salesDB, ordersDB, ticketsDB, inventoryDB, configDB } from '@/lib/db/indexedDB';
+import { useCatalogStore } from '@/store/catalogStore';
+import {
+  COLLECTIONS,
+  ensureCollectionSeeded,
+  fetchCollection,
+  fetchDocument,
+  mergeById,
+  removeDocument,
+  subscribeCollection,
+  upsertDocument,
+} from '@/lib/firebase/firestore';
 import type {
-  Product,
-  Category,
   Sale,
   Order,
   Ticket,
@@ -15,18 +23,11 @@ import type {
 } from '@/types';
 
 // ============================================================
-// LocalStorage keys for demo persistence
+// LocalStorage keys for demo persistence / local cache
 // ============================================================
-const LS_PRODUCTS = 'fs_admin_products';
-const LS_CATEGORIES = 'fs_admin_categories';
 const LS_PROMOTIONS = 'fs_admin_promotions';
 const LS_USERS = 'fs_admin_users';
 const LS_EXTENDED_CONFIG = 'fs_admin_extended_config';
-const BROKEN_BLAZER_IMAGE = 'https://images.unsplash.com/photo-1594938298603-c8148c4b3f2d?w=800';
-const BLAZER_IMAGES = [
-  'https://images.unsplash.com/photo-1592878904946-b3cd8ae243d0?w=800',
-  'https://images.unsplash.com/photo-1551232864-3f0890e580d9?w=800',
-];
 
 // ============================================================
 // Extended types for Admin features
@@ -273,109 +274,18 @@ function buildTicketsFromSales(sales: Sale[]): Ticket[] {
 }
 
 // ============================================================
-// 1. useProducts Hook (Products + Categories CRUD)
+// 1. useProducts Hook (Products + Categories CRUD synced with Firebase)
 // ============================================================
 export function useProducts() {
-  const [products, setProducts] = useState<Product[]>(() => {
-    try {
-      const saved = localStorage.getItem(LS_PRODUCTS);
-      if (!saved) return initialProducts;
-
-      return (JSON.parse(saved) as Product[]).map((product) =>
-        product.id === 'prod-001' && product.images.includes(BROKEN_BLAZER_IMAGE)
-          ? { ...product, images: BLAZER_IMAGES }
-          : product
-      );
-    } catch {
-      return initialProducts;
-    }
-  });
-
-  const [categories, setCategories] = useState<Category[]>(() => {
-    try {
-      const saved = localStorage.getItem(LS_CATEGORIES);
-      return saved ? (JSON.parse(saved) as Category[]) : initialCategories;
-    } catch {
-      return initialCategories;
-    }
-  });
-
-  const saveProducts = useCallback((next: Product[]) => {
-    setProducts(next);
-    try {
-      localStorage.setItem(LS_PRODUCTS, JSON.stringify(next));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, []);
-
-  const saveCategories = useCallback((next: Category[]) => {
-    setCategories(next);
-    try {
-      localStorage.setItem(LS_CATEGORIES, JSON.stringify(next));
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const addProduct = useCallback(
-    (product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>) => {
-      const now = new Date().toISOString();
-      const newProduct: Product = {
-        ...product,
-        id: `prod-${Date.now()}`,
-        createdAt: now,
-        updatedAt: now,
-      };
-      saveProducts([newProduct, ...products]);
-      return newProduct;
-    },
-    [products, saveProducts]
-  );
-
-  const updateProduct = useCallback(
-    (id: string, updates: Partial<Product>) => {
-      const next = products.map((p) =>
-        p.id === id ? { ...p, ...updates, updatedAt: new Date().toISOString() } : p
-      );
-      saveProducts(next);
-    },
-    [products, saveProducts]
-  );
-
-  const deleteProduct = useCallback(
-    (id: string) => {
-      saveProducts(products.filter((p) => p.id !== id));
-    },
-    [products, saveProducts]
-  );
-
-  const addCategory = useCallback(
-    (cat: Omit<Category, 'id' | 'order'>) => {
-      const newCat: Category = {
-        ...cat,
-        id: `cat-${Date.now()}`,
-        order: categories.length + 1,
-      };
-      saveCategories([...categories, newCat]);
-      return newCat;
-    },
-    [categories, saveCategories]
-  );
-
-  const updateCategory = useCallback(
-    (id: string, updates: Partial<Category>) => {
-      saveCategories(categories.map((c) => (c.id === id ? { ...c, ...updates } : c)));
-    },
-    [categories, saveCategories]
-  );
-
-  const deleteCategory = useCallback(
-    (id: string) => {
-      saveCategories(categories.filter((c) => c.id !== id));
-    },
-    [categories, saveCategories]
-  );
+  const products = useCatalogStore((s) => s.products);
+  const categories = useCatalogStore((s) => s.categories);
+  const addProduct = useCatalogStore((s) => s.addProduct);
+  const updateProduct = useCatalogStore((s) => s.updateProduct);
+  const deleteProduct = useCatalogStore((s) => s.deleteProduct);
+  const addCategory = useCatalogStore((s) => s.addCategory);
+  const updateCategory = useCatalogStore((s) => s.updateCategory);
+  const deleteCategory = useCatalogStore((s) => s.deleteCategory);
+  const setProducts = useCatalogStore((s) => s.setProducts);
 
   return {
     products,
@@ -386,12 +296,12 @@ export function useProducts() {
     addCategory,
     updateCategory,
     deleteCategory,
-    setProducts: saveProducts,
+    setProducts,
   };
 }
 
 // ============================================================
-// 2. useSales Hook (Sales, Orders, Tickets from IndexedDB)
+// 2. useSales Hook (Sales, Orders, Tickets from Firestore + IndexedDB)
 // ============================================================
 export interface UnifiedSaleRow {
   id: string;
@@ -424,18 +334,47 @@ export function useSales() {
       const demoTicketIds = new Set(
         buildTicketsFromSales(buildSeedSales()).map((ticket) => ticket.id)
       );
-      const dbSales = (await salesDB.getAll()).filter((sale) => !demoSaleIds.has(sale.id));
-      const dbOrders = await ordersDB.getAll();
-      const dbTickets = (await ticketsDB.getAll()).filter(
-        (ticket) => !demoTicketIds.has(ticket.id)
-      );
 
-      setSales(dbSales.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-      setOrders(dbOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-      setTickets(dbTickets.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      const [localSales, localOrders, localTickets] = await Promise.all([
+        salesDB.getAll(),
+        ordersDB.getAll(),
+        ticketsDB.getAll(),
+      ]);
+
+      let mergedSales = localSales;
+      let mergedOrders = localOrders;
+      let mergedTickets = localTickets;
+
+      try {
+        const [remoteSales, remoteOrders, remoteTickets] = await Promise.all([
+          fetchCollection<Sale>(COLLECTIONS.sales),
+          fetchCollection<Order>(COLLECTIONS.orders),
+          fetchCollection<Ticket>(COLLECTIONS.tickets),
+        ]);
+
+        mergedSales = mergeById(localSales, remoteSales, (s) => s.id);
+        mergedOrders = mergeById(localOrders, remoteOrders, (o) => o.id);
+        mergedTickets = mergeById(localTickets, remoteTickets, (t) => t.id);
+
+        // Cache remote records locally in IndexedDB
+        await Promise.allSettled([
+          ...remoteSales.map((s) => salesDB.put(s)),
+          ...remoteOrders.map((o) => ordersDB.put(o)),
+          ...remoteTickets.map((t) => ticketsDB.put(t)),
+        ]);
+      } catch (fbErr) {
+        console.warn('[useSales] Firestore fetch failed, using IndexedDB cache:', fbErr);
+      }
+
+      const filteredSales = mergedSales.filter((sale) => !demoSaleIds.has(sale.id));
+      const filteredTickets = mergedTickets.filter((ticket) => !demoTicketIds.has(ticket.id));
+
+      setSales(filteredSales.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      setOrders(mergedOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      setTickets(filteredTickets.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
     } catch (err) {
       console.error('[useSales] Error loading sales:', err);
-      setError('No se pudieron cargar las ventas guardadas en este dispositivo.');
+      setError('No se pudieron cargar las ventas guardadas.');
     } finally {
       setLoading(false);
     }
@@ -446,6 +385,33 @@ export function useSales() {
   }, [refresh]);
 
   useEffect(() => {
+    const demoSaleIds = new Set(buildSeedSales().map((sale) => sale.id));
+    const demoTicketIds = new Set(
+      buildTicketsFromSales(buildSeedSales()).map((ticket) => ticket.id)
+    );
+
+    const unsubSales = subscribeCollection<Sale>(COLLECTIONS.sales, (remoteSales) => {
+      setSales((prev) =>
+        mergeById(prev, remoteSales, (s) => s.id)
+          .filter((sale) => !demoSaleIds.has(sale.id))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    });
+    const unsubOrders = subscribeCollection<Order>(COLLECTIONS.orders, (remoteOrders) => {
+      setOrders((prev) =>
+        mergeById(prev, remoteOrders, (o) => o.id).sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        )
+      );
+    });
+    const unsubTickets = subscribeCollection<Ticket>(COLLECTIONS.tickets, (remoteTickets) => {
+      setTickets((prev) =>
+        mergeById(prev, remoteTickets, (t) => t.id)
+          .filter((ticket) => !demoTicketIds.has(ticket.id))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    });
+
     const refreshWhenVisible = () => {
       if (document.visibilityState === 'visible') {
         void refresh();
@@ -455,6 +421,9 @@ export function useSales() {
     window.addEventListener('focus', refreshWhenVisible);
     document.addEventListener('visibilitychange', refreshWhenVisible);
     return () => {
+      unsubSales();
+      unsubOrders();
+      unsubTickets();
       window.removeEventListener('focus', refreshWhenVisible);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
     };
@@ -521,7 +490,7 @@ export interface InventoryRow {
 }
 
 export function useInventory() {
-  const { products, setProducts } = useProducts();
+  const { products } = useProducts();
   const [inventoryMap, setInventoryMap] = useState<Record<string, InventoryItem>>({});
   const [loading, setLoading] = useState(true);
 
@@ -533,6 +502,17 @@ export function useInventory() {
       for (const item of dbItems) {
         map[item.variantId] = item;
       }
+
+      try {
+        const remoteItems = await fetchCollection<InventoryItem>(COLLECTIONS.inventory);
+        for (const item of remoteItems) {
+          map[item.variantId] = item;
+          await inventoryDB.put(item);
+        }
+      } catch (fbErr) {
+        console.warn('[useInventory] Firestore sync skipped:', fbErr);
+      }
+
       setInventoryMap(map);
     } catch (err) {
       console.error('[useInventory] Error loading inventory:', err);
@@ -543,6 +523,20 @@ export function useInventory() {
 
   useEffect(() => {
     void loadInventory();
+    const unsubscribe = subscribeCollection<InventoryItem>(
+      COLLECTIONS.inventory,
+      (remoteItems) => {
+        if (remoteItems.length === 0) return;
+        setInventoryMap((prev) => {
+          const next = { ...prev };
+          for (const item of remoteItems) {
+            next[item.variantId] = item;
+          }
+          return next;
+        });
+      }
+    );
+    return () => unsubscribe();
   }, [loadInventory]);
 
   const rows: InventoryRow[] = products.flatMap((p) =>
@@ -569,20 +563,8 @@ export function useInventory() {
       const safeStock = Math.max(0, newStock);
       const now = new Date().toISOString();
 
-      // Update product variant in localStorage
-      const nextProducts = products.map((p) => {
-        if (p.id !== productId) return p;
-        return {
-          ...p,
-          updatedAt: now,
-          variants: p.variants.map((v) =>
-            v.id === variantId ? { ...v, stock: safeStock } : v
-          ),
-        };
-      });
-      setProducts(nextProducts);
-
-      // Persist in IndexedDB inventory store
+      // Persist single variant in IndexedDB & Firestore inventory collection
+      // (single source of truth shared in real time across all TPVs & Storefront)
       const targetProd = products.find((p) => p.id === productId);
       const targetVar = targetProd?.variants.find((v) => v.id === variantId);
       const existing = inventoryMap[variantId];
@@ -592,12 +574,19 @@ export function useInventory() {
         sku: targetVar?.sku ?? existing?.sku ?? variantId,
         stock: safeStock,
         minStock: existing?.minStock ?? 5,
+        location: existing?.location ?? 'Tienda Principal',
         lastUpdated: now,
       };
       await inventoryDB.put(item);
       setInventoryMap((prev) => ({ ...prev, [variantId]: item }));
+
+      try {
+        await upsertDocument(COLLECTIONS.inventory, variantId, item);
+      } catch (fbErr) {
+        console.warn('[useInventory] Failed to sync stock to Firestore:', fbErr);
+      }
     },
-    [products, setProducts, inventoryMap]
+    [products, inventoryMap]
   );
 
   return {
@@ -623,11 +612,19 @@ export function useConfig() {
         const dbCfg = await configDB.get();
         const extRaw = localStorage.getItem(LS_EXTENDED_CONFIG);
         const extParsed = extRaw ? (JSON.parse(extRaw) as Partial<ExtendedStoreConfig>) : {};
+        let remoteCfg: Partial<ExtendedStoreConfig> | null = null;
+        try {
+          remoteCfg = await fetchDocument<ExtendedStoreConfig>(COLLECTIONS.config, 'store');
+        } catch (fbErr) {
+          console.warn('[useConfig] Firestore load skipped:', fbErr);
+        }
+
         if (mounted) {
           setConfig({
             ...DEFAULT_EXTENDED_CONFIG,
             ...(dbCfg ?? {}),
             ...extParsed,
+            ...(remoteCfg ?? {}),
           });
         }
       } catch (err) {
@@ -656,6 +653,12 @@ export function useConfig() {
     };
     await configDB.set(baseConfig);
     localStorage.setItem(LS_EXTENDED_CONFIG, JSON.stringify(next));
+
+    try {
+      await upsertDocument(COLLECTIONS.config, 'store', next);
+    } catch (fbErr) {
+      console.warn('[useConfig] Failed to save config to Firestore:', fbErr);
+    }
   }, []);
 
   return { config, loading, saveConfig };
@@ -674,6 +677,24 @@ export function usePromotions() {
     }
   });
 
+  useEffect(() => {
+    let unsub: (() => void) | undefined;
+    (async () => {
+      try {
+        await ensureCollectionSeeded(COLLECTIONS.promotions, SEED_PROMOTIONS, (p) => p.id);
+        unsub = subscribeCollection<Promotion>(COLLECTIONS.promotions, (remote) => {
+          if (remote.length > 0) {
+            setPromotions(remote);
+            localStorage.setItem(LS_PROMOTIONS, JSON.stringify(remote));
+          }
+        });
+      } catch (err) {
+        console.warn('[usePromotions] Firestore sync skipped:', err);
+      }
+    })();
+    return () => unsub?.();
+  }, []);
+
   const persist = (next: Promotion[]) => {
     setPromotions(next);
     localStorage.setItem(LS_PROMOTIONS, JSON.stringify(next));
@@ -682,18 +703,38 @@ export function usePromotions() {
   const addPromotion = (promo: Omit<Promotion, 'id'>) => {
     const newPromo: Promotion = { ...promo, id: `promo-${Date.now()}` };
     persist([newPromo, ...promotions]);
+    void upsertDocument(COLLECTIONS.promotions, newPromo.id, newPromo).catch(console.warn);
   };
 
   const updatePromotion = (id: string, updates: Partial<Promotion>) => {
-    persist(promotions.map((p) => (p.id === id ? { ...p, ...updates } : p)));
+    let updatedPromo: Promotion | undefined;
+    const next = promotions.map((p) => {
+      if (p.id !== id) return p;
+      updatedPromo = { ...p, ...updates };
+      return updatedPromo;
+    });
+    persist(next);
+    if (updatedPromo) {
+      void upsertDocument(COLLECTIONS.promotions, id, updatedPromo).catch(console.warn);
+    }
   };
 
   const deletePromotion = (id: string) => {
     persist(promotions.filter((p) => p.id !== id));
+    void removeDocument(COLLECTIONS.promotions, id).catch(console.warn);
   };
 
   const toggleActive = (id: string) => {
-    persist(promotions.map((p) => (p.id === id ? { ...p, active: !p.active } : p)));
+    let toggled: Promotion | undefined;
+    const next = promotions.map((p) => {
+      if (p.id !== id) return p;
+      toggled = { ...p, active: !p.active };
+      return toggled;
+    });
+    persist(next);
+    if (toggled) {
+      void upsertDocument(COLLECTIONS.promotions, id, toggled).catch(console.warn);
+    }
   };
 
   return { promotions, addPromotion, updatePromotion, deletePromotion, toggleActive };
@@ -712,6 +753,24 @@ export function useUsers() {
     }
   });
 
+  useEffect(() => {
+    let unsub: (() => void) | undefined;
+    (async () => {
+      try {
+        await ensureCollectionSeeded(COLLECTIONS.users, SEED_USERS, (u) => u.id);
+        unsub = subscribeCollection<User>(COLLECTIONS.users, (remote) => {
+          if (remote.length > 0) {
+            setUsers(remote);
+            localStorage.setItem(LS_USERS, JSON.stringify(remote));
+          }
+        });
+      } catch (err) {
+        console.warn('[useUsers] Firestore sync skipped:', err);
+      }
+    })();
+    return () => unsub?.();
+  }, []);
+
   const persist = (next: User[]) => {
     setUsers(next);
     localStorage.setItem(LS_USERS, JSON.stringify(next));
@@ -726,14 +785,25 @@ export function useUsers() {
       createdAt: new Date().toISOString(),
     };
     persist([newUser, ...users]);
+    void upsertDocument(COLLECTIONS.users, newUser.id, newUser).catch(console.warn);
   };
 
   const updateUserRole = (id: string, role: UserRole) => {
-    persist(users.map((u) => (u.id === id ? { ...u, role } : u)));
+    let updatedUser: User | undefined;
+    const next = users.map((u) => {
+      if (u.id !== id) return u;
+      updatedUser = { ...u, role };
+      return updatedUser;
+    });
+    persist(next);
+    if (updatedUser) {
+      void upsertDocument(COLLECTIONS.users, id, updatedUser).catch(console.warn);
+    }
   };
 
   const deleteUser = (id: string) => {
     persist(users.filter((u) => u.id !== id));
+    void removeDocument(COLLECTIONS.users, id).catch(console.warn);
   };
 
   return { users, addUser, updateUserRole, deleteUser };

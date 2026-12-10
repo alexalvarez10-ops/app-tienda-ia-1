@@ -1,10 +1,8 @@
-import { products } from '@/data/mockData';
+import { useInventory } from '@/hooks/useAdmin';
 
 export default function AdminInventory() {
-  const variants = products.flatMap(p =>
-    p.variants.map(v => ({ ...v, productName: p.name, productId: p.id }))
-  );
-  const lowStock = variants.filter(v => v.stock < 5);
+  const { rows } = useInventory();
+  const lowStock = rows.filter((v) => v.stock < v.minStock);
 
   return (
     <div className="p-8">
@@ -24,8 +22,8 @@ export default function AdminInventory() {
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
-            {variants.map(v => (
-              <tr key={v.sku} className={v.stock < 5 ? 'bg-amber-50' : 'hover:bg-gray-50'}>
+            {rows.map(v => (
+              <tr key={v.variantId} className={v.stock < v.minStock ? 'bg-amber-50' : 'hover:bg-gray-50'}>
                 <td className="px-4 py-2 font-medium">{v.productName}</td>
                 <td className="px-4 py-2 text-gray-500 font-mono text-xs">{v.sku}</td>
                 <td className="px-4 py-2">{v.size}</td>
@@ -36,7 +34,7 @@ export default function AdminInventory() {
                   {v.color}
                 </td>
                 <td className="px-4 py-2">
-                  <span className={`font-bold ${v.stock < 5 ? 'text-amber-600' : 'text-green-600'}`}>
+                  <span className={`font-bold ${v.stock < v.minStock ? 'text-amber-600' : 'text-green-600'}`}>
                     {v.stock}
                   </span>
                 </td>

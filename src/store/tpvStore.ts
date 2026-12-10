@@ -13,6 +13,22 @@ import {
   inventoryDB,
   configDB,
 } from '@/lib/db/indexedDB';
+import { trackEvent } from '@/lib/firebase/client';
+import {
+  COLLECTIONS,
+  fetchCollection,
+  fetchDocument,
+  upsertDocument,
+} from '@/lib/firebase/firestore';
+import {
+  InsufficientStockError,
+  commitTPVSaleTransaction,
+  seedMissingInventoryFromProducts,
+  subscribeInventory,
+  type StockCheckItem,
+} from '@/lib/firebase/inventory';
+import { useCatalogStore } from '@/store/catalogStore';
+import type { InventoryItem } from '@/types';
 
 const TAX_RATE = 0.21;
 
@@ -66,6 +82,7 @@ interface TPVStore {
   // Inventory cache (variantId -> stock)
   inventoryMap: Record<string, number>;
   inventoryLoaded: boolean;
+  inventorySynced: boolean;
 
   // Sale completion state
   lastSale: Sale | null;
@@ -74,6 +91,7 @@ interface TPVStore {
 
   // Actions
   loadInventory: () => Promise<void>;
+  startInventorySync: () => () => void;
   getVariantStock: (productId: string, variantId: string, fallbackStock: number) => number;
   addItem: (product: Product, size: string, color: string, qty?: number) => { ok: boolean; error?: string };
   updateQty: (itemId: string, qty: number) => { ok: boolean; error?: string };
@@ -151,6 +169,7 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
 
   inventoryMap: {},
   inventoryLoaded: false,
+  inventorySynced: false,
 
   lastSale: null,
   lastTicket: null,
@@ -164,10 +183,63 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         map[item.variantId] = item.stock;
       }
       set({ inventoryMap: map, inventoryLoaded: true });
+
+      // Ensure Firestore has all product variants and sync latest inventory
+      try {
+        await seedMissingInventoryFromProducts(useCatalogStore.getState().products);
+        const remoteItems = await fetchCollection<InventoryItem>(COLLECTIONS.inventory);
+        if (remoteItems.length > 0) {
+          const mergedMap = { ...map };
+          for (const remote of remoteItems) {
+            mergedMap[remote.variantId] = remote.stock;
+            await inventoryDB.put(remote);
+          }
+          set({ inventoryMap: mergedMap, inventorySynced: true });
+        }
+      } catch (fbErr) {
+        console.warn('[TPVStore] Firestore inventory sync skipped:', fbErr);
+        set({ inventorySynced: false });
+      }
     } catch (err) {
       console.error('[TPVStore] Error loading inventory from IndexedDB:', err);
       set({ inventoryLoaded: true });
     }
+  },
+
+  startInventorySync: () => {
+    void get().loadInventory();
+
+    const unsubscribe = subscribeInventory(
+      (remoteItems) => {
+        if (remoteItems.length === 0) return;
+
+        const nextMap: Record<string, number> = { ...get().inventoryMap };
+        for (const item of remoteItems) {
+          nextMap[item.variantId] = item.stock;
+          void inventoryDB.put(item).catch(() => {});
+        }
+
+        // Keep maxStock of active saleItems synchronized with shared Firestore stock
+        const updatedSaleItems = get().saleItems.map((si) =>
+          si.variantId in nextMap
+            ? { ...si, maxStock: nextMap[si.variantId] }
+            : si
+        );
+
+        set({
+          inventoryMap: nextMap,
+          inventoryLoaded: true,
+          inventorySynced: true,
+          saleItems: updatedSaleItems,
+        });
+      },
+      (err) => {
+        console.warn('[TPVStore] Real-time inventory subscription error:', err);
+        set({ inventorySynced: false });
+      }
+    );
+
+    return unsubscribe;
   },
 
   getVariantStock: (_productId, variantId, fallbackStock) => {
@@ -384,17 +456,6 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
     set({ isProcessing: true });
 
     try {
-      // 1. Verify stock before completing
-      for (const item of saleItems) {
-        const invRecord = await inventoryDB.getByVariant(item.variantId);
-        const currentStock = invRecord ? invRecord.stock : item.maxStock;
-        if (currentStock < item.quantity) {
-          throw new Error(
-            `Stock insuficiente para ${item.name} (${item.size}/${item.color}). Disponible: ${currentStock}`
-          );
-        }
-      }
-
       const now = new Date();
       const nowIso = now.toISOString();
       const saleId = uuidv4();
@@ -402,11 +463,20 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
       const shortCode = saleId.slice(0, 4).toUpperCase();
       const ticketId = `TPV-${dateStamp}-${shortCode}`;
 
-      // 2. Load store config (or fallback)
-      const storedConfig = await configDB.get();
+      // 1. Load store config (Firestore -> IndexedDB -> fallback)
+      let storedConfig = await configDB.get();
+      try {
+        const remoteConfig = await fetchDocument<StoreConfig>(COLLECTIONS.config, 'store');
+        if (remoteConfig) {
+          storedConfig = remoteConfig;
+          await configDB.set(remoteConfig);
+        }
+      } catch {
+        // Use local config fallback
+      }
       const config = storedConfig ?? DEFAULT_STORE_CONFIG;
 
-      // 3. Build Sale & Ticket
+      // 2. Build Sale & Ticket
       const sale: Sale = {
         id: saleId,
         items: saleItems.map((i) => ({
@@ -452,29 +522,79 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         printed: false,
       };
 
-      // 4. Persist Sale & Ticket in IndexedDB
+      const stockCheckItems: StockCheckItem[] = saleItems.map((item) => ({
+        productId: item.productId,
+        variantId: item.variantId,
+        name: item.name,
+        size: item.size,
+        color: item.color,
+        sku: item.sku,
+        quantity: item.quantity,
+        fallbackStock: item.maxStock,
+      }));
+
+      // 3. Atomic Firestore transaction across all TPVs (with offline fallback)
+      const nextInventoryMap = { ...inventoryMap };
+      let updatedInventoryItems: InventoryItem[] | null = null;
+
+      try {
+        updatedInventoryItems = await commitTPVSaleTransaction(stockCheckItems, sale, ticket);
+      } catch (txErr) {
+        if (txErr instanceof InsufficientStockError) {
+          throw txErr;
+        }
+        const errCode = (txErr as { code?: string })?.code ?? '';
+        const isOffline = !navigator.onLine || errCode === 'unavailable';
+        if (!isOffline) {
+          console.warn('[TPVStore] Firestore transaction failed, falling back to local:', txErr);
+        }
+
+        // Local IndexedDB stock check & update fallback
+        for (const item of saleItems) {
+          const invRecord = await inventoryDB.getByVariant(item.variantId);
+          const currentStock = invRecord ? invRecord.stock : item.maxStock;
+          if (currentStock < item.quantity) {
+            throw new Error(
+              `Stock insuficiente para ${item.name} (${item.size}/${item.color}). Disponible: ${currentStock}`
+            );
+          }
+        }
+
+        updatedInventoryItems = [];
+        for (const item of saleItems) {
+          const existingInv = await inventoryDB.getByVariant(item.variantId);
+          const baseStock = existingInv ? existingInv.stock : item.maxStock;
+          const newStock = Math.max(0, baseStock - item.quantity);
+          const invItem: InventoryItem = {
+            productId: item.productId,
+            variantId: item.variantId,
+            sku: existingInv?.sku ?? item.sku,
+            stock: newStock,
+            minStock: existingInv?.minStock ?? 5,
+            location: existingInv?.location ?? 'Tienda Principal',
+            lastUpdated: nowIso,
+          };
+          updatedInventoryItems.push(invItem);
+          void upsertDocument(COLLECTIONS.inventory, item.variantId, invItem).catch(() => {});
+        }
+        void upsertDocument(COLLECTIONS.sales, sale.id, sale).catch(() => {});
+        void upsertDocument(COLLECTIONS.tickets, ticket.id, ticket).catch(() => {});
+      }
+
+      // 4. Mirror Sale, Ticket & Inventory into IndexedDB + local state
       await salesDB.put(sale);
       await ticketsDB.put(ticket);
-
-      // 5. Update Inventory in IndexedDB & local cache
-      const nextInventoryMap = { ...inventoryMap };
-      for (const item of saleItems) {
-        const existingInv = await inventoryDB.getByVariant(item.variantId);
-        const baseStock = existingInv ? existingInv.stock : item.maxStock;
-        const newStock = Math.max(0, baseStock - item.quantity);
-
-        await inventoryDB.put({
-          productId: item.productId,
-          variantId: item.variantId,
-          sku: existingInv?.sku ?? item.sku,
-          stock: newStock,
-          minStock: existingInv?.minStock ?? 5,
-          location: existingInv?.location ?? 'Tienda Principal',
-          lastUpdated: nowIso,
-        });
-
-        nextInventoryMap[item.variantId] = newStock;
+      for (const invItem of updatedInventoryItems) {
+        await inventoryDB.put(invItem);
+        nextInventoryMap[invItem.variantId] = invItem.stock;
       }
+
+      trackEvent('purchase', {
+        transaction_id: sale.id,
+        value: sale.total,
+        currency: config.currency || 'EUR',
+        payment_type: paymentMethod,
+      });
 
       // 6. Clear current sale & store last completed sale/ticket
       set({

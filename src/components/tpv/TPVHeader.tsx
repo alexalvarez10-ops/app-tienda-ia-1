@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Clock, LayoutDashboard, Monitor, Store, UserCheck } from 'lucide-react';
+import { Clock, Cloud, CloudOff, LayoutDashboard, Monitor, Store, UserCheck } from 'lucide-react';
 import { useAuthStore } from '@/store/authStore';
+import { useTPVStore } from '@/store/tpvStore';
 
 export default function TPVHeader() {
   const user = useAuthStore((s) => s.user);
+  const inventorySynced = useTPVStore((s) => s.inventorySynced);
   const [now, setNow] = useState(() => new Date());
 
   useEffect(() => {
@@ -42,6 +44,25 @@ export default function TPVHeader() {
         <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wide bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 uppercase">
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
           MODO PUNTO DE VENTA
+        </span>
+        <span
+          title={
+            inventorySynced
+              ? 'Stock sincronizado en tiempo real entre todos los TPV'
+              : 'Trabajando con caché local de inventario'
+          }
+          className={`hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+            inventorySynced
+              ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+              : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+          }`}
+        >
+          {inventorySynced ? (
+            <Cloud className="w-3 h-3" />
+          ) : (
+            <CloudOff className="w-3 h-3" />
+          )}
+          <span>{inventorySynced ? 'Stock compartido' : 'Stock local'}</span>
         </span>
       </div>
 

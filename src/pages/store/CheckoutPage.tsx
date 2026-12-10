@@ -12,7 +12,16 @@ import {
 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { useCartStore } from '@/store/cartStore';
-import { ordersDB } from '@/lib/db/indexedDB';
+import { useCatalogStore } from '@/store/catalogStore';
+import { inventoryDB, ordersDB } from '@/lib/db/indexedDB';
+import { trackEvent } from '@/lib/firebase/client';
+import { COLLECTIONS, upsertDocument } from '@/lib/firebase/firestore';
+import {
+  InsufficientStockError,
+  commitOnlineOrderTransaction,
+  type StockCheckItem,
+} from '@/lib/firebase/inventory';
+import { showToast } from '@/components/ui/Toast';
 import type { CartItem as CartItemType, Order, PaymentMethod } from '@/types';
 import { CartItem } from '@/components/store/CartItem';
 import {
@@ -252,10 +261,50 @@ export default function CheckoutPage() {
       notes: `Pedido DEMO ${orderNumber} · Pago: ${PAYMENT_LABELS[paymentOption]}`,
     };
 
+    const catalogProducts = useCatalogStore.getState().products;
+    const catalogInventory = useCatalogStore.getState().inventoryMap;
+    const stockCheckItems: StockCheckItem[] = items.map((cartItem) => {
+      const product = catalogProducts.find((p) => p.id === cartItem.productId);
+      const variant = product?.variants.find((v) => v.id === cartItem.variantId);
+      const fallbackStock =
+        catalogInventory[cartItem.variantId]?.stock ?? variant?.stock ?? cartItem.quantity;
+      return {
+        productId: cartItem.productId,
+        variantId: cartItem.variantId,
+        name: cartItem.name,
+        size: cartItem.size,
+        color: cartItem.color,
+        sku: variant?.sku ?? cartItem.variantId,
+        quantity: cartItem.quantity,
+        fallbackStock,
+      };
+    });
+
     try {
+      const updatedItems = await commitOnlineOrderTransaction(stockCheckItems, newOrder);
+      for (const invItem of updatedItems) {
+        await inventoryDB.put(invItem);
+      }
       await ordersDB.put(newOrder);
+      trackEvent('purchase', {
+        transaction_id: newOrder.id,
+        value: newOrder.total,
+        currency: 'EUR',
+        payment_type: paymentOption,
+      });
     } catch (err) {
-      console.error('[CheckoutPage] Failed to save order to IndexedDB:', err);
+      if (err instanceof InsufficientStockError) {
+        setIsProcessing(false);
+        showToast.error(err.message);
+        return;
+      }
+      console.warn('[CheckoutPage] Firestore order transaction fallback to local:', err);
+      try {
+        await ordersDB.put(newOrder);
+      } catch (idbErr) {
+        console.error('[CheckoutPage] Failed to save order to IndexedDB:', idbErr);
+      }
+      void upsertDocument(COLLECTIONS.orders, newOrder.id, newOrder).catch(() => {});
     }
 
     try {

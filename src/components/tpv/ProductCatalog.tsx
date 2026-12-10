@@ -22,7 +22,6 @@ interface ProductCardItemProps {
 
 function TPVProductCard({ product, onFeedback }: ProductCardItemProps) {
   const addItem = useTPVStore((s) => s.addItem);
-  const getVariantStock = useTPVStore((s) => s.getVariantStock);
 
   const uniqueColors = useMemo(() => {
     const seen = new Map<string, string | undefined>();
@@ -57,8 +56,11 @@ function TPVProductCard({ product, onFeedback }: ProductCardItemProps) {
     (v) => v.color === selectedColor && v.size === activeSize
   );
 
+  const liveVariantStock = useTPVStore((s) =>
+    activeVariant ? s.inventoryMap[activeVariant.id] : undefined
+  );
   const stock = activeVariant
-    ? getVariantStock(product.id, activeVariant.id, activeVariant.stock)
+    ? liveVariantStock ?? activeVariant.stock
     : 0;
   const quantityInSale = useTPVStore((s) =>
     activeVariant

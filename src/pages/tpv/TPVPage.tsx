@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ShoppingBag, Grid, CheckCircle, AlertCircle } from 'lucide-react';
-import { products } from '@/data/mockData';
+import { useCatalogStore } from '@/store/catalogStore';
 import { useTPVStore } from '@/store/tpvStore';
 import TPVHeader from '@/components/tpv/TPVHeader';
 import ProductCatalog from '@/components/tpv/ProductCatalog';
@@ -16,7 +16,8 @@ interface ToastNotice {
 }
 
 export default function TPVPage() {
-  const loadInventory = useTPVStore((s) => s.loadInventory);
+  const products = useCatalogStore((s) => s.products);
+  const startInventorySync = useTPVStore((s) => s.startInventorySync);
   const saleItems = useTPVStore((s) => s.saleItems);
 
   // Mobile view tab toggle: 'catalog' | 'sale'
@@ -25,8 +26,11 @@ export default function TPVPage() {
   const [toast, setToast] = useState<ToastNotice | null>(null);
 
   useEffect(() => {
-    void loadInventory();
-  }, [loadInventory]);
+    const unsubscribe = startInventorySync();
+    return () => {
+      unsubscribe();
+    };
+  }, [startInventorySync]);
 
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
     const id = Date.now();

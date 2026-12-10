@@ -1,0 +1,62 @@
+import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
+import { getAnalytics, isSupported, logEvent, type Analytics } from 'firebase/analytics';
+import { getAuth, type Auth } from 'firebase/auth';
+import {
+  initializeFirestore,
+  getFirestore,
+  type Firestore,
+} from 'firebase/firestore';
+
+export const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'AIzaSyBPKQUqMugLKJTO7cl09CGgywq-dO3IOk0',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'tpvtienda-98584.firebaseapp.com',
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || 'tpvtienda-98584',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || 'tpvtienda-98584.firebasestorage.app',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '100130403030',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:100130403030:web:7353e4c220429e579bcf77',
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || 'G-N5B29G40TW',
+};
+
+const existingApp = getApps().length > 0;
+export const app: FirebaseApp = existingApp ? getApp() : initializeApp(firebaseConfig);
+export const auth: Auth = getAuth(app);
+
+function initDb(firebaseApp: FirebaseApp): Firestore {
+  try {
+    return initializeFirestore(firebaseApp, { ignoreUndefinedProperties: true });
+  } catch {
+    // Already initialized (e.g. Vite HMR)
+    return getFirestore(firebaseApp);
+  }
+}
+
+export const db: Firestore = initDb(app);
+
+let analyticsInstance: Analytics | null = null;
+const analyticsReady: Promise<Analytics | null> =
+  typeof window !== 'undefined'
+    ? isSupported()
+        .then((supported) => {
+          if (supported) {
+            analyticsInstance = getAnalytics(app);
+          }
+          return analyticsInstance;
+        })
+        .catch(() => null)
+    : Promise.resolve(null);
+
+export async function getFirebaseAnalytics(): Promise<Analytics | null> {
+  if (analyticsInstance) return analyticsInstance;
+  return analyticsReady;
+}
+
+export function trackEvent(eventName: string, params?: Record<string, unknown>): void {
+  void getFirebaseAnalytics().then((analytics) => {
+    if (!analytics) return;
+    try {
+      logEvent(analytics, eventName, params);
+    } catch {
+      // Ignore analytics errors in restricted browsers
+    }
+  });
+}

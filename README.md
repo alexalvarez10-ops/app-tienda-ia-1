@@ -18,7 +18,14 @@ Para comprobar una compilación de producción, ejecuta `npm run build`.
 
 Importa este repositorio en Vercel con el preset **Vite**. El directorio de salida es `dist`; no se necesitan comandos de instalación o compilación personalizados.
 
-Supabase es opcional. Para conectarlo, configura `VITE_SUPABASE_URL` y `VITE_SUPABASE_ANON_KEY` en los ajustes del proyecto de Vercel. No uses claves de servicio en variables `VITE_`.
+## Firebase
+
+La aplicación está conectada a **Firebase** (proyecto `tpvtienda-98584`) usando:
+- **Firebase App & Analytics** (`src/lib/firebase/client.ts`)
+- **Cloud Firestore** (`src/lib/firebase/firestore.ts`) para sincronizar productos, categorías, inventario, ventas TPV, tickets, pedidos online, configuración, promociones y usuarios (con caché offline en IndexedDB/localStorage).
+- **Firebase Authentication** (`src/store/authStore.ts`) para iniciar sesión con email y contraseña.
+
+Opcionalmente puedes sobreescribir la configuración mediante variables `VITE_FIREBASE_*` en `.env.local` o en Vercel (ver `.env.example`).
 
 ## Limitaciones de la demo
 

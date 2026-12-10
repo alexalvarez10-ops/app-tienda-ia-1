@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { products as mockProducts, categories as mockCategories } from '@/data/mockData';
+import { useCatalogStore } from '@/store/catalogStore';
 import type { Product, Category } from '@/types';
 
 export type SortOption = 'relevance' | 'price-asc' | 'price-desc' | 'newest';
@@ -29,9 +29,25 @@ export function getTotalStock(product: Product): number {
 }
 
 /**
- * Filter, search, and sort products from mock data.
+ * Filter, search, and sort products from Firebase-synced catalog store.
  */
 export function useProducts(filters: ProductFilters = {}) {
+  const rawProducts = useCatalogStore((s) => s.products);
+  const catalogCategories = useCatalogStore((s) => s.categories);
+  const inventoryMap = useCatalogStore((s) => s.inventoryMap);
+
+  // Overlay real-time shared inventory stock onto product variants
+  const catalogProducts = useMemo(() => {
+    if (Object.keys(inventoryMap).length === 0) return rawProducts;
+    return rawProducts.map((product) => ({
+      ...product,
+      variants: product.variants.map((variant) => {
+        const live = inventoryMap[variant.id];
+        return live !== undefined ? { ...variant, stock: live.stock } : variant;
+      }),
+    }));
+  }, [rawProducts, inventoryMap]);
+
   const {
     categorySlug,
     search,
@@ -47,7 +63,7 @@ export function useProducts(filters: ProductFilters = {}) {
   } = filters;
 
   const filteredProducts = useMemo(() => {
-    let result = [...mockProducts];
+    let result = [...catalogProducts];
 
     // Special virtual categories: novedades & rebajas
     if (categorySlug) {
@@ -57,7 +73,7 @@ export function useProducts(filters: ProductFilters = {}) {
       } else if (normalized === 'rebajas') {
         result = result.filter((p) => p.onSale);
       } else if (normalized !== 'todos' && normalized !== 'all') {
-        const matchedCat = mockCategories.find(
+        const matchedCat = catalogCategories.find(
           (c) => c.slug.toLowerCase() === normalized || c.id === categorySlug
         );
         if (matchedCat) {
@@ -138,6 +154,8 @@ export function useProducts(filters: ProductFilters = {}) {
 
     return result;
   }, [
+    catalogProducts,
+    catalogCategories,
     categorySlug,
     search,
     minPrice,
@@ -153,13 +171,13 @@ export function useProducts(filters: ProductFilters = {}) {
 
   const availableSizes = useMemo(() => {
     const set = new Set<string>();
-    mockProducts.forEach((p) => p.variants.forEach((v) => set.add(v.size)));
+    catalogProducts.forEach((p) => p.variants.forEach((v) => set.add(v.size)));
     return Array.from(set);
-  }, []);
+  }, [catalogProducts]);
 
   const availableColors = useMemo(() => {
     const map = new Map<string, string>();
-    mockProducts.forEach((p) =>
+    catalogProducts.forEach((p) =>
       p.variants.forEach((v) => {
         if (!map.has(v.color)) {
           map.set(v.color, v.colorHex ?? '#000000');
@@ -167,26 +185,27 @@ export function useProducts(filters: ProductFilters = {}) {
       })
     );
     return Array.from(map.entries()).map(([name, hex]) => ({ name, hex }));
-  }, []);
+  }, [catalogProducts]);
 
   const priceBounds = useMemo(() => {
-    const prices = mockProducts.map(getEffectivePrice);
+    if (catalogProducts.length === 0) return { min: 0, max: 200 };
+    const prices = catalogProducts.map(getEffectivePrice);
     return {
       min: Math.floor(Math.min(...prices)),
       max: Math.ceil(Math.max(...prices)),
     };
-  }, []);
+  }, [catalogProducts]);
 
   const getProductById = (id: string): Product | undefined =>
-    mockProducts.find((p) => p.id === id);
+    catalogProducts.find((p) => p.id === id);
 
   const getCategoryBySlug = (slug: string): Category | undefined =>
-    mockCategories.find((c) => c.slug.toLowerCase() === slug.toLowerCase());
+    catalogCategories.find((c) => c.slug.toLowerCase() === slug.toLowerCase());
 
   return {
     products: filteredProducts,
-    allProducts: mockProducts,
-    categories: mockCategories,
+    allProducts: catalogProducts,
+    categories: catalogCategories,
     availableSizes,
     availableColors,
     priceBounds,

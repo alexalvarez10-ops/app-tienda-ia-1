@@ -1,6 +1,13 @@
 import { create } from 'zustand';
-import type { User } from '../types';
-import { supabase } from '../lib/supabase/client';
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import type { User, UserRole } from '../types';
+import { auth, trackEvent } from '../lib/firebase/client';
+import { COLLECTIONS, fetchDocument, upsertDocument } from '../lib/firebase/firestore';
 
 interface AuthStore {
   user: User | null;
@@ -13,6 +20,68 @@ interface AuthStore {
   logout: () => Promise<void>;
   checkSession: () => Promise<void>;
   clearError: () => void;
+}
+
+interface FirestoreUserProfile {
+  id?: string;
+  email?: string;
+  name?: string;
+  role?: UserRole;
+  avatarUrl?: string;
+  createdAt?: string;
+}
+
+const DEMO_USER_STORAGE_KEY = 'fs_demo_user';
+
+async function resolveFirebaseUserProfile(fbUser: FirebaseUser): Promise<User> {
+  const fallbackName = fbUser.displayName || fbUser.email?.split('@')[0] || 'Usuario';
+  const fallbackUser: User = {
+    id: fbUser.uid,
+    email: fbUser.email ?? '',
+    name: fallbackName,
+    role: 'admin',
+    avatarUrl: fbUser.photoURL ?? undefined,
+    createdAt: fbUser.metadata.creationTime ?? new Date().toISOString(),
+  };
+
+  try {
+    const profile = await fetchDocument<FirestoreUserProfile>(COLLECTIONS.users, fbUser.uid);
+    if (profile) {
+      return {
+        id: fbUser.uid,
+        email: profile.email ?? fbUser.email ?? '',
+        name: profile.name ?? fallbackName,
+        role: profile.role ?? 'admin',
+        avatarUrl: profile.avatarUrl ?? fbUser.photoURL ?? undefined,
+        createdAt: profile.createdAt ?? fallbackUser.createdAt,
+      };
+    }
+
+    // Create initial user profile document in Firestore on first login
+    await upsertDocument(COLLECTIONS.users, fbUser.uid, fallbackUser);
+  } catch (err) {
+    console.warn('[Firebase Auth] Could not sync user profile with Firestore:', err);
+  }
+
+  return fallbackUser;
+}
+
+function getFirebaseAuthErrorMessage(err: unknown): string {
+  const code = (err as { code?: string })?.code ?? '';
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Email o contraseña incorrectos.';
+    case 'auth/invalid-email':
+      return 'El formato del email no es válido.';
+    case 'auth/too-many-requests':
+      return 'Demasiados intentos. Espera unos minutos e inténtalo de nuevo.';
+    case 'auth/network-request-failed':
+      return 'Error de conexión con Firebase.';
+    default:
+      return err instanceof Error ? err.message : 'Error al iniciar sesión';
+  }
 }
 
 export const useAuthStore = create<AuthStore>((set) => ({
@@ -36,49 +105,23 @@ export const useAuthStore = create<AuthStore>((set) => ({
         role: 'admin',
         createdAt: new Date().toISOString(),
       };
-      localStorage.setItem('fs_demo_user', JSON.stringify(demoUser));
+      localStorage.setItem(DEMO_USER_STORAGE_KEY, JSON.stringify(demoUser));
       set({ user: demoUser, isAuthenticated: true, isLoading: false, error: null });
+      trackEvent('login', { method: 'demo' });
       return;
     }
 
     try {
-      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) throw error;
-
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', data.user?.id)
-        .single();
-
-      const user: User = {
-        id: data.user?.id ?? '',
-        email: data.user?.email ?? '',
-        name: profile?.name ?? email,
-        role: profile?.role ?? 'staff',
-        avatarUrl: profile?.avatar_url,
-        createdAt: data.user?.created_at ?? new Date().toISOString(),
-      };
-
-      set({ user, isAuthenticated: true, isLoading: false });
+      const credential = await signInWithEmailAndPassword(auth, email, password);
+      localStorage.removeItem(DEMO_USER_STORAGE_KEY);
+      const user = await resolveFirebaseUserProfile(credential.user);
+      set({ user, isAuthenticated: true, isLoading: false, error: null });
+      trackEvent('login', { method: 'firebase_email' });
     } catch (err: unknown) {
-      // In development/demo with placeholder Supabase URL, fallback to demo user
-      const isPlaceholder = (import.meta.env.VITE_SUPABASE_URL as string)?.includes('placeholder');
-      if (isPlaceholder || email === 'admin@demo.com') {
-        const demoUser: User = {
-          id: 'usr-demo-admin',
-          email,
-          name: email.split('@')[0],
-          role: 'admin',
-          createdAt: new Date().toISOString(),
-        };
-        localStorage.setItem('fs_demo_user', JSON.stringify(demoUser));
-        set({ user: demoUser, isAuthenticated: true, isLoading: false, error: null });
-        return;
-      }
-
-      const msg = err instanceof Error ? err.message : 'Error al iniciar sesión';
-      set({ error: msg, isLoading: false });
+      set({
+        error: getFirebaseAuthErrorMessage(err),
+        isLoading: false,
+      });
     }
   },
 
@@ -90,58 +133,58 @@ export const useAuthStore = create<AuthStore>((set) => ({
       role,
       createdAt: new Date().toISOString(),
     };
-    localStorage.setItem('fs_demo_user', JSON.stringify(demoUser));
+    localStorage.setItem(DEMO_USER_STORAGE_KEY, JSON.stringify(demoUser));
     set({ user: demoUser, isAuthenticated: true, isLoading: false, error: null });
+    trackEvent('login', { method: `demo_${role}` });
   },
 
   logout: async () => {
-    localStorage.removeItem('fs_demo_user');
+    localStorage.removeItem(DEMO_USER_STORAGE_KEY);
     try {
-      await supabase.auth.signOut();
+      await signOut(auth);
     } catch {
-      // ignore
+      // ignore signOut errors when offline
     }
     set({ user: null, isAuthenticated: false });
   },
 
   checkSession: async () => {
     set({ isLoading: true });
-    // Check local demo session
+
+    // Check active Firebase Auth session first
+    const fbUser = await new Promise<FirebaseUser | null>((resolve) => {
+      const unsubscribe = onAuthStateChanged(
+        auth,
+        (currentUser) => {
+          unsubscribe();
+          resolve(currentUser);
+        },
+        () => {
+          unsubscribe();
+          resolve(null);
+        }
+      );
+    });
+
+    if (fbUser) {
+      const user = await resolveFirebaseUserProfile(fbUser);
+      set({ user, isAuthenticated: true, isLoading: false });
+      return;
+    }
+
+    // Fallback to local demo session if present
     try {
-      const savedDemo = localStorage.getItem('fs_demo_user');
+      const savedDemo = localStorage.getItem(DEMO_USER_STORAGE_KEY);
       if (savedDemo) {
         const user = JSON.parse(savedDemo) as User;
         set({ user, isAuthenticated: true, isLoading: false });
         return;
       }
     } catch {
-      // ignore
+      // ignore invalid stored JSON
     }
 
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user) {
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', session.user.id)
-          .single();
-
-        const user: User = {
-          id: session.user.id,
-          email: session.user.email ?? '',
-          name: profile?.name ?? session.user.email ?? '',
-          role: profile?.role ?? 'staff',
-          avatarUrl: profile?.avatar_url,
-          createdAt: session.user.created_at ?? new Date().toISOString(),
-        };
-        set({ user, isAuthenticated: true });
-      }
-    } catch (err) {
-      console.error('[AuthStore] session check failed', err);
-    } finally {
-      set({ isLoading: false });
-    }
+    set({ isLoading: false });
   },
 
   clearError: () => set({ error: null }),
