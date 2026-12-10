@@ -1,6 +1,7 @@
 import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import { getAnalytics, isSupported, logEvent, type Analytics } from 'firebase/analytics';
 import { getAuth, type Auth } from 'firebase/auth';
+import { getDatabase, type Database } from 'firebase/database';
 import {
   initializeFirestore,
   getFirestore,
@@ -15,11 +16,18 @@ export const firebaseConfig = {
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '100130403030',
   appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:100130403030:web:7353e4c220429e579bcf77',
   measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || 'G-N5B29G40TW',
+  databaseURL:
+    import.meta.env.VITE_FIREBASE_DATABASE_URL ||
+    'https://tpvtienda-98584-default-rtdb.firebaseio.com',
 };
 
 const existingApp = getApps().length > 0;
 export const app: FirebaseApp = existingApp ? getApp() : initializeApp(firebaseConfig);
 export const auth: Auth = getAuth(app);
+export const realtimeDatabase: Database = getDatabase(
+  app,
+  firebaseConfig.databaseURL || undefined
+);
 
 function initDb(firebaseApp: FirebaseApp): Firestore {
   try {

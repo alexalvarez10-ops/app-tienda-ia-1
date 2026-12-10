@@ -145,9 +145,14 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
             ensureCollectionSeeded(COLLECTIONS.products, get().products, (p) => p.id),
             ensureCollectionSeeded(COLLECTIONS.categories, get().categories, (c) => c.id),
           ]);
+        } catch (err) {
+          console.warn('[Firebase Catalog] Product/category seed skipped or failed:', err);
+        }
+
+        try {
           await seedMissingInventoryFromProducts(get().products);
         } catch (err) {
-          console.warn('[Firebase Catalog] Seed skipped or failed:', err);
+          console.warn('[Firebase Inventory] Initial stock seed failed:', err);
         }
 
         if (cancelled) return;
@@ -161,7 +166,9 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
               );
               writeLocalProducts(sanitized);
               set({ products: sanitized, isSynced: true, syncError: null });
-              void seedMissingInventoryFromProducts(sanitized).catch(() => {});
+              void seedMissingInventoryFromProducts(sanitized).catch((err) =>
+                console.warn('[Firebase Inventory] Product stock seed failed:', err)
+              );
             }
           },
           (err) => {
@@ -231,6 +238,9 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
     const prev = get().products;
     set({ products: next });
     writeLocalProducts(next);
+    void seedMissingInventoryFromProducts(next).catch((err) =>
+      console.warn('[Firebase Inventory] Product stock seed failed:', err)
+    );
 
     const nextIds = new Set(next.map((p) => p.id));
     for (const p of next) {
@@ -291,11 +301,13 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
         location: 'Tienda Principal',
         lastUpdated: now,
       };
-      void inventoryDB.put(invItem).catch(() => {});
-      void upsertDocument(COLLECTIONS.inventory, variant.id, invItem).catch((err) =>
-        console.warn('[Firebase Catalog] Failed to seed variant inventory:', err)
+      void inventoryDB.put(invItem).catch((err) =>
+        console.warn('[IndexedDB Inventory] Failed to cache new variant:', err)
       );
     }
+    void seedMissingInventoryFromProducts([newProduct]).catch((err) =>
+      console.warn('[Firebase Inventory] Failed to seed new product:', err)
+    );
     return newProduct;
   },
 
@@ -312,6 +324,9 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
     if (updatedProduct) {
       void upsertDocument(COLLECTIONS.products, id, updatedProduct).catch((err) =>
         console.warn('[Firebase Catalog] Failed to update product:', err)
+      );
+      void seedMissingInventoryFromProducts([updatedProduct]).catch((err) =>
+        console.warn('[Firebase Inventory] Failed to seed updated product:', err)
       );
     }
   },

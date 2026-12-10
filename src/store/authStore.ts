@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import {
   onAuthStateChanged,
+  signInAnonymously,
   signInWithEmailAndPassword,
   signOut,
   type User as FirebaseUser,
@@ -16,7 +17,7 @@ interface AuthStore {
   error: string | null;
 
   login: (email: string, password: string) => Promise<void>;
-  loginAsDemo: (role?: 'admin' | 'staff' | 'customer') => void;
+  loginAsDemo: (role?: 'admin' | 'staff' | 'customer') => Promise<void>;
   logout: () => Promise<void>;
   checkSession: () => Promise<void>;
   clearError: () => void;
@@ -34,6 +35,26 @@ interface FirestoreUserProfile {
 const DEMO_USER_STORAGE_KEY = 'fs_demo_user';
 
 async function resolveFirebaseUserProfile(fbUser: FirebaseUser): Promise<User> {
+  if (fbUser.isAnonymous) {
+    const savedDemo = localStorage.getItem(DEMO_USER_STORAGE_KEY);
+    if (savedDemo) {
+      try {
+        const demoUser = JSON.parse(savedDemo) as User;
+        if (demoUser.id === fbUser.uid) return demoUser;
+      } catch {
+        localStorage.removeItem(DEMO_USER_STORAGE_KEY);
+      }
+    }
+
+    return {
+      id: fbUser.uid,
+      email: '',
+      name: 'Empleado TPV Demo',
+      role: 'staff',
+      createdAt: fbUser.metadata.creationTime ?? new Date().toISOString(),
+    };
+  }
+
   const fallbackName = fbUser.displayName || fbUser.email?.split('@')[0] || 'Usuario';
   const fallbackUser: User = {
     id: fbUser.uid,
@@ -93,25 +114,27 @@ export const useAuthStore = create<AuthStore>((set) => ({
   login: async (email, password) => {
     set({ isLoading: true, error: null });
 
-    // Allow instant demo credentials for Admin & TPV testing
-    if (
+    const isDemoLogin =
       (email === 'admin@demo.com' && password === 'admin123') ||
-      email.toLowerCase().includes('demo')
-    ) {
-      const demoUser: User = {
-        id: 'usr-demo-admin',
-        email: email || 'admin@demo.com',
-        name: 'Administrador Demo',
-        role: 'admin',
-        createdAt: new Date().toISOString(),
-      };
-      localStorage.setItem(DEMO_USER_STORAGE_KEY, JSON.stringify(demoUser));
-      set({ user: demoUser, isAuthenticated: true, isLoading: false, error: null });
-      trackEvent('login', { method: 'demo' });
-      return;
-    }
+      email.toLowerCase().includes('demo');
 
     try {
+      if (isDemoLogin) {
+        const credential = await signInAnonymously(auth);
+        const user: User = {
+          id: credential.user.uid,
+          email: email || 'admin@demo.com',
+          name: 'Administrador Demo',
+          role: 'admin',
+          createdAt:
+            credential.user.metadata.creationTime ?? new Date().toISOString(),
+        };
+        localStorage.setItem(DEMO_USER_STORAGE_KEY, JSON.stringify(user));
+        set({ user, isAuthenticated: true, isLoading: false, error: null });
+        trackEvent('login', { method: 'demo_anonymous' });
+        return;
+      }
+
       const credential = await signInWithEmailAndPassword(auth, email, password);
       localStorage.removeItem(DEMO_USER_STORAGE_KEY);
       const user = await resolveFirebaseUserProfile(credential.user);
@@ -125,17 +148,27 @@ export const useAuthStore = create<AuthStore>((set) => ({
     }
   },
 
-  loginAsDemo: (role = 'admin') => {
-    const demoUser: User = {
-      id: `usr-demo-${role}`,
-      email: `${role}@demo.com`,
-      name: role === 'admin' ? 'Administrador Demo' : 'Empleado TPV Demo',
-      role,
-      createdAt: new Date().toISOString(),
-    };
-    localStorage.setItem(DEMO_USER_STORAGE_KEY, JSON.stringify(demoUser));
-    set({ user: demoUser, isAuthenticated: true, isLoading: false, error: null });
-    trackEvent('login', { method: `demo_${role}` });
+  loginAsDemo: async (role = 'admin') => {
+    set({ isLoading: true, error: null });
+    try {
+      const credential = await signInAnonymously(auth);
+      const demoUser: User = {
+        id: credential.user.uid,
+        email: `${role}@demo.com`,
+        name: role === 'admin' ? 'Administrador Demo' : 'Empleado TPV Demo',
+        role,
+        createdAt:
+          credential.user.metadata.creationTime ?? new Date().toISOString(),
+      };
+      localStorage.setItem(DEMO_USER_STORAGE_KEY, JSON.stringify(demoUser));
+      set({ user: demoUser, isAuthenticated: true, isLoading: false, error: null });
+      trackEvent('login', { method: `demo_${role}_anonymous` });
+    } catch (err: unknown) {
+      set({
+        error: getFirebaseAuthErrorMessage(err),
+        isLoading: false,
+      });
+    }
   },
 
   logout: async () => {

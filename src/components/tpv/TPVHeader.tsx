@@ -66,8 +66,8 @@ export default function TPVHeader() {
           <span>
             {inventorySynced
               ? 'Stock compartido'
-              : syncStatusMessage?.includes('Firestore')
-              ? 'Activa Firestore'
+              : syncStatusMessage?.includes('VITE_FIREBASE_DATABASE_URL')
+              ? 'Configura Firebase'
               : 'Sync local'}
           </span>
         </span>

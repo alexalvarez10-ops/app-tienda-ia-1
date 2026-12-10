@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Minus, Package, Plus } from 'lucide-react';
 import { useInventory } from '@/hooks/useAdmin';
+import { getInventorySyncErrorMessage } from '@/lib/firebase/inventory';
 import { Modal } from '@/components/ui/Modal';
 import { showToast } from '@/components/ui/Toast';
 
@@ -28,7 +29,7 @@ export default function AdminProducts() {
       showToast.success(`Stock actualizado: ${nextStock} unidades`);
     } catch (error) {
       console.error('[AdminProducts] Error updating variant stock:', error);
-      showToast.error('No se pudo guardar el cambio de stock.');
+      showToast.error(getInventorySyncErrorMessage(error));
     } finally {
       setSavingVariantId(null);
     }

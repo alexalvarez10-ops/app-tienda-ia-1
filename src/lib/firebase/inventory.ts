@@ -1,16 +1,14 @@
 import {
-  collection,
-  doc,
-  getDocs,
-  onSnapshot,
+  get,
+  onValue,
+  ref,
   runTransaction,
-  writeBatch,
-  type Transaction,
+  set,
   type Unsubscribe,
-} from 'firebase/firestore';
-import { db } from './client';
+} from 'firebase/database';
+import { firebaseConfig, realtimeDatabase } from './client';
 import { COLLECTIONS, stripUndefined } from './firestore';
-import type { InventoryItem, Order, Product, Sale, Ticket } from '@/types';
+import type { InventoryItem, Product } from '@/types';
 
 export class InsufficientStockError extends Error {
   constructor(message: string) {
@@ -30,141 +28,186 @@ export interface StockCheckItem {
   fallbackStock: number;
 }
 
+function requireDatabaseUrl(): void {
+  if (!firebaseConfig.databaseURL) {
+    throw new Error(
+      'Falta VITE_FIREBASE_DATABASE_URL. Crea Realtime Database en Firebase y configura su URL.'
+    );
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function toInventoryItems(value: unknown): InventoryItem[] {
+  if (!isRecord(value)) return [];
+
+  return Object.entries(value).flatMap(([variantId, rawItem]) => {
+    if (!isRecord(rawItem) || typeof rawItem.stock !== 'number') return [];
+    return [{ ...rawItem, variantId } as InventoryItem];
+  });
+}
+
+export function getInventorySyncErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!firebaseConfig.databaseURL) {
+    return 'Configura VITE_FIREBASE_DATABASE_URL con la URL de Realtime Database en Firebase.';
+  }
+  if (/permission_denied|permission denied/i.test(message)) {
+    return 'Firebase ha denegado el acceso al stock. Inicia sesión con una cuenta Firebase y revisa las reglas de Realtime Database.';
+  }
+  return `No se pudo sincronizar el stock con Firebase: ${message}`;
+}
+
 /**
- * Ensures every product variant has an inventory document in Firestore without
- * overwriting existing inventory counts.
+ * Seeds missing product variants in Realtime Database without overwriting stock.
  */
 export async function seedMissingInventoryFromProducts(
   products: Product[]
 ): Promise<InventoryItem[]> {
-  const snap = await getDocs(collection(db, COLLECTIONS.inventory));
-  const existingIds = new Set(snap.docs.map((d) => d.id));
-  const existingItems = snap.docs.map((d) => d.data() as InventoryItem);
-
-  const missing: InventoryItem[] = [];
+  requireDatabaseUrl();
   const now = new Date().toISOString();
-
+  const missing: InventoryItem[] = [];
   for (const product of products) {
     for (const variant of product.variants) {
-      if (!existingIds.has(variant.id)) {
-        missing.push({
-          productId: product.id,
-          variantId: variant.id,
-          sku: variant.sku,
-          stock: variant.stock,
-          minStock: 5,
-          location: 'Tienda Principal',
-          lastUpdated: now,
-        });
+      missing.push({
+        productId: product.id,
+        variantId: variant.id,
+        sku: variant.sku,
+        stock: variant.stock,
+        minStock: 5,
+        location: 'Tienda Principal',
+        lastUpdated: now,
+      });
+    }
+  }
+
+  if (missing.length === 0) return fetchInventory();
+
+  const result = await runTransaction(
+    ref(realtimeDatabase, COLLECTIONS.inventory),
+    (currentValue) => {
+      const current = isRecord(currentValue) ? { ...currentValue } : {};
+      for (const item of missing) {
+        if (!(item.variantId in current)) {
+          current[item.variantId] = item;
+        }
       }
-    }
-  }
+      return current;
+    },
+    { applyLocally: false }
+  );
+  return toInventoryItems(result.snapshot.val());
+}
 
-  if (missing.length > 0) {
-    const batch = writeBatch(db);
-    for (const item of missing) {
-      batch.set(doc(db, COLLECTIONS.inventory, item.variantId), stripUndefined(item));
-    }
-    await batch.commit();
-  }
+export async function fetchInventory(): Promise<InventoryItem[]> {
+  requireDatabaseUrl();
+  const snapshot = await get(ref(realtimeDatabase, COLLECTIONS.inventory));
+  return toInventoryItems(snapshot.val());
+}
 
-  return [...existingItems, ...missing];
+export async function upsertInventoryItem(item: InventoryItem): Promise<void> {
+  requireDatabaseUrl();
+  await set(
+    ref(realtimeDatabase, `${COLLECTIONS.inventory}/${item.variantId}`),
+    stripUndefined(item)
+  );
 }
 
 export function subscribeInventory(
   onData: (items: InventoryItem[], meta: { fromCache: boolean }) => void,
   onError?: (error: Error) => void
 ): Unsubscribe {
-  return onSnapshot(
-    collection(db, COLLECTIONS.inventory),
-    { includeMetadataChanges: true },
-    (snap) => {
-      onData(
-        snap.docs.map((d) => d.data() as InventoryItem),
-        { fromCache: snap.metadata.fromCache }
-      );
+  if (!firebaseConfig.databaseURL) {
+    onError?.(new Error('Falta VITE_FIREBASE_DATABASE_URL.'));
+    return () => {};
+  }
+
+  return onValue(
+    ref(realtimeDatabase, COLLECTIONS.inventory),
+    (snapshot) => {
+      onData(toInventoryItems(snapshot.val()), { fromCache: false });
     },
-    (err) => {
-      onError?.(err);
+    (error) => {
+      onError?.(error);
     }
   );
 }
 
 /**
- * Shared atomic Firestore transaction: reads all variant inventory docs,
- * validates sufficient stock, decrements counts, and executes extra writes.
+ * Atomically validates and decrements all requested variants in Realtime Database.
  */
-async function runStockDeductionTransaction(
+export async function commitStockDeductionTransaction(
   items: StockCheckItem[],
-  timestamp: string,
-  onWrite: (tx: Transaction) => void
+  timestamp: string
 ): Promise<InventoryItem[]> {
-  return runTransaction(db, async (tx) => {
-    // All reads must happen before any writes in a Firestore transaction
-    const reads = await Promise.all(
-      items.map(async (item) => {
-        const invRef = doc(db, COLLECTIONS.inventory, item.variantId);
-        const invSnap = await tx.get(invRef);
-        return { item, invRef, invSnap };
-      })
-    );
+  requireDatabaseUrl();
 
-    const updatedItems: InventoryItem[] = [];
+  const mergedItems = new Map<string, StockCheckItem>();
+  for (const item of items) {
+    const existing = mergedItems.get(item.variantId);
+    if (existing) {
+      existing.quantity += item.quantity;
+    } else {
+      mergedItems.set(item.variantId, { ...item });
+    }
+  }
 
-    for (const { item, invSnap } of reads) {
-      const existing = invSnap.exists() ? (invSnap.data() as InventoryItem) : undefined;
-      const currentStock = existing ? existing.stock : item.fallbackStock;
+  let stockError: InsufficientStockError | null = null;
+  const result = await runTransaction(
+    ref(realtimeDatabase, COLLECTIONS.inventory),
+    (currentValue) => {
+      stockError = null;
+      const current = isRecord(currentValue) ? { ...currentValue } : {};
 
-      if (currentStock < item.quantity) {
-        throw new InsufficientStockError(
-          `Stock insuficiente para ${item.name} (${item.size}/${item.color}). Disponible: ${currentStock}`
-        );
+      for (const item of mergedItems.values()) {
+        const rawExisting = current[item.variantId];
+        const existing = isRecord(rawExisting) ? rawExisting : undefined;
+        const storedStock = existing?.stock;
+        const currentStock =
+          typeof storedStock === 'number' && Number.isFinite(storedStock)
+            ? storedStock
+            : item.fallbackStock;
+
+        if (currentStock < item.quantity) {
+          stockError = new InsufficientStockError(
+            `Stock insuficiente para ${item.name} (${item.size}/${item.color}). Disponible: ${currentStock}`
+          );
+          return;
+        }
+
+        const updatedItem: InventoryItem = {
+          productId: item.productId,
+          variantId: item.variantId,
+          sku:
+            typeof existing?.sku === 'string' ? existing.sku : item.sku,
+          stock: currentStock - item.quantity,
+          minStock:
+            typeof existing?.minStock === 'number' ? existing.minStock : 5,
+          location:
+            typeof existing?.location === 'string'
+              ? existing.location
+              : 'Tienda Principal',
+          lastUpdated: timestamp,
+        };
+        current[item.variantId] = updatedItem;
       }
 
-      updatedItems.push({
-        productId: item.productId,
-        variantId: item.variantId,
-        sku: existing?.sku ?? item.sku,
-        stock: currentStock - item.quantity,
-        minStock: existing?.minStock ?? 5,
-        location: existing?.location ?? 'Tienda Principal',
-        lastUpdated: timestamp,
-      });
-    }
+      return current;
+    },
+    { applyLocally: false }
+  );
 
-    for (let i = 0; i < reads.length; i++) {
-      tx.set(reads[i].invRef, stripUndefined(updatedItems[i]), { merge: true });
-    }
-    onWrite(tx);
+  if (!result.committed) {
+    if (stockError) throw stockError;
+    throw new Error('Firebase no pudo confirmar la actualización del stock.');
+  }
 
-    return updatedItems;
-  });
-}
-
-/**
- * Atomically verifies stock, decrements inventory, and saves Sale + Ticket in
- * a single Firestore transaction so concurrent TPVs cannot oversell.
- */
-export async function commitTPVSaleTransaction(
-  items: StockCheckItem[],
-  sale: Sale,
-  ticket: Ticket
-): Promise<InventoryItem[]> {
-  return runStockDeductionTransaction(items, sale.createdAt, (tx) => {
-    tx.set(doc(db, COLLECTIONS.sales, sale.id), stripUndefined(sale));
-    tx.set(doc(db, COLLECTIONS.tickets, ticket.id), stripUndefined(ticket));
-  });
-}
-
-/**
- * Atomically verifies stock, decrements inventory, and saves an online Order
- * so online purchases and TPVs always share consistent stock.
- */
-export async function commitOnlineOrderTransaction(
-  items: StockCheckItem[],
-  order: Order
-): Promise<InventoryItem[]> {
-  return runStockDeductionTransaction(items, order.createdAt, (tx) => {
-    tx.set(doc(db, COLLECTIONS.orders, order.id), stripUndefined(order));
+  return Array.from(mergedItems.keys()).flatMap((variantId) => {
+    const rawItem = result.snapshot.child(variantId).val();
+    return isRecord(rawItem)
+      ? [{ ...rawItem, variantId } as InventoryItem]
+      : [];
   });
 }

@@ -12,6 +12,12 @@ import {
   upsertDocument,
 } from '@/lib/firebase/firestore';
 import {
+  getInventorySyncErrorMessage,
+  fetchInventory,
+  subscribeInventory,
+  upsertInventoryItem,
+} from '@/lib/firebase/inventory';
+import {
   broadcastInventoryUpdate,
   subscribeCrossTabSync,
 } from '@/lib/sync/broadcastSync';
@@ -504,6 +510,7 @@ export function useInventory() {
   const { products } = useProducts();
   const [inventoryMap, setInventoryMap] = useState<Record<string, InventoryItem>>({});
   const [loading, setLoading] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const loadInventory = useCallback(async () => {
     setLoading(true);
@@ -515,18 +522,21 @@ export function useInventory() {
       }
 
       try {
-        const remoteItems = await fetchCollection<InventoryItem>(COLLECTIONS.inventory);
+        const remoteItems = await fetchInventory();
         for (const item of remoteItems) {
           map[item.variantId] = item;
           await inventoryDB.put(item);
         }
+        setSyncError(null);
       } catch (fbErr) {
-        console.warn('[useInventory] Firestore sync skipped:', fbErr);
+        console.warn('[useInventory] Realtime Database sync skipped:', fbErr);
+        setSyncError(getInventorySyncErrorMessage(fbErr));
       }
 
       setInventoryMap(map);
     } catch (err) {
       console.error('[useInventory] Error loading inventory:', err);
+      setSyncError('No se pudo cargar el inventario local.');
     } finally {
       setLoading(false);
     }
@@ -545,10 +555,10 @@ export function useInventory() {
         });
       }
     });
-    const unsubscribe = subscribeCollection<InventoryItem>(
-      COLLECTIONS.inventory,
+    const unsubscribe = subscribeInventory(
       (remoteItems) => {
         if (remoteItems.length === 0) return;
+        setSyncError(null);
         setInventoryMap((prev) => {
           const next = { ...prev };
           for (const item of remoteItems) {
@@ -556,6 +566,10 @@ export function useInventory() {
           }
           return next;
         });
+      },
+      (err) => {
+        console.error('[useInventory] Realtime Database subscription error:', err);
+        setSyncError(getInventorySyncErrorMessage(err));
       }
     );
     return () => {
@@ -588,7 +602,7 @@ export function useInventory() {
       const safeStock = Math.max(0, newStock);
       const now = new Date().toISOString();
 
-      // Confirm the shared stock update in Firestore before updating local caches.
+      // Confirm the shared stock update before updating local caches.
       const targetProd = products.find((p) => p.id === productId);
       const targetVar = targetProd?.variants.find((v) => v.id === variantId);
       const existing = inventoryMap[variantId];
@@ -601,8 +615,9 @@ export function useInventory() {
         location: existing?.location ?? 'Tienda Principal',
         lastUpdated: now,
       };
-      await upsertDocument(COLLECTIONS.inventory, variantId, item);
+      await upsertInventoryItem(item);
       await inventoryDB.put(item);
+      setSyncError(null);
       setInventoryMap((prev) => ({ ...prev, [variantId]: item }));
       useCatalogStore.setState((state) => ({
         inventoryMap: { ...state.inventoryMap, [variantId]: item },
@@ -618,6 +633,7 @@ export function useInventory() {
     loading,
     updateStock,
     refresh: loadInventory,
+    syncError,
   };
 }
 

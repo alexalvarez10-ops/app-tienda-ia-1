@@ -1,12 +1,17 @@
 import { useInventory } from '@/hooks/useAdmin';
 
 export default function AdminInventory() {
-  const { rows } = useInventory();
+  const { rows, syncError } = useInventory();
   const lowStock = rows.filter((v) => v.stock < v.minStock);
 
   return (
     <div className="p-8">
       <h1 className="text-2xl font-bold mb-2">Inventario</h1>
+      {syncError && (
+        <div role="alert" className="mb-6 rounded border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+          {syncError}
+        </div>
+      )}
       {lowStock.length > 0 && (
         <div className="bg-amber-50 border border-amber-200 rounded px-4 py-3 mb-6 text-sm text-amber-800">
           ⚠️ {lowStock.length} variantes con stock bajo (&lt;5 unidades)

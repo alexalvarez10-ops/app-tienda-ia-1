@@ -1,0 +1,13 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "inventory": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      "$variantId": {
+        ".validate": "newData.hasChildren(['productId', 'variantId', 'sku', 'stock', 'minStock', 'lastUpdated']) && newData.child('productId').isString() && newData.child('variantId').isString() && newData.child('sku').isString() && newData.child('stock').isNumber() && newData.child('stock').val() >= 0 && newData.child('minStock').isNumber() && newData.child('lastUpdated').isString()"
+      }
+    }
+  }
+}

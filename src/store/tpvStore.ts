@@ -20,7 +20,8 @@ import {
 } from '@/lib/firebase/firestore';
 import {
   InsufficientStockError,
-  commitTPVSaleTransaction,
+  commitStockDeductionTransaction,
+  getInventorySyncErrorMessage,
   seedMissingInventoryFromProducts,
   subscribeInventory,
   type StockCheckItem,
@@ -196,14 +197,8 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
       try {
         await seedMissingInventoryFromProducts(useCatalogStore.getState().products);
       } catch (fbErr) {
-        const code = (fbErr as { code?: string })?.code ?? '';
-        const msg =
-          code === 'not-found'
-            ? 'Crea la base Cloud Firestore en Firebase Console para sincronizar entre dispositivos'
-            : code === 'permission-denied'
-            ? 'Permisos de Firestore denegados; revisa las reglas de seguridad'
-            : 'Sin conexión con Firestore; usando sincronización local';
-        console.warn('[TPVStore] Firestore inventory sync skipped:', fbErr);
+        const msg = getInventorySyncErrorMessage(fbErr);
+        console.warn('[TPVStore] Firebase inventory sync skipped:', fbErr);
         set({ inventorySynced: false, syncStatusMessage: msg });
       }
     } catch (err) {
@@ -246,7 +241,7 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
       }
     });
 
-    const unsubFirestore = subscribeInventory(
+    const unsubInventory = subscribeInventory(
       (remoteItems, meta) => {
         if (remoteItems.length === 0) {
           if (!meta.fromCache) {
@@ -257,21 +252,15 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         applyInventoryItems(remoteItems, !meta.fromCache);
       },
       (err) => {
-        const code = (err as { code?: string })?.code ?? '';
-        const msg =
-          code === 'not-found'
-            ? 'Crea la base Cloud Firestore en Firebase Console para sincronizar entre dispositivos'
-            : code === 'permission-denied'
-            ? 'Permisos de Firestore denegados; revisa las reglas de seguridad'
-            : 'Sin conexión con Firestore; usando sincronización local';
-        console.warn('[TPVStore] Real-time inventory subscription error:', err);
+        const msg = getInventorySyncErrorMessage(err);
+        console.warn('[TPVStore] Realtime Database inventory subscription error:', err);
         set({ inventorySynced: false, syncStatusMessage: msg });
       }
     );
 
     return () => {
       unsubCrossTab();
-      unsubFirestore();
+      unsubInventory();
     };
   },
 
@@ -566,26 +555,21 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         fallbackStock: item.maxStock,
       }));
 
-      // 3. Commit the stock, sale, and ticket together in Firestore.
+      // 3. Confirm the shared stock deduction in Realtime Database.
       const nextInventoryMap = { ...inventoryMap };
       let updatedInventoryItems: InventoryItem[] | null = null;
 
       try {
-        updatedInventoryItems = await commitTPVSaleTransaction(stockCheckItems, sale, ticket);
+        updatedInventoryItems = await commitStockDeductionTransaction(
+          stockCheckItems,
+          nowIso
+        );
       } catch (txErr) {
         if (txErr instanceof InsufficientStockError) {
           throw txErr;
         }
-        console.error('[TPVStore] Firestore transaction failed; sale was not recorded:', txErr);
-        const code = (txErr as { code?: string })?.code ?? '';
-        const message =
-          code === 'permission-denied'
-            ? 'Firebase ha denegado la escritura. El acceso demo no inicia sesión en Firebase; inicia sesión con una cuenta Firebase y revisa las reglas de inventory, sales y tickets.'
-            : code === 'not-found'
-            ? 'No se encuentra Cloud Firestore en el proyecto configurado. Crea la base de datos en Firebase Console y comprueba el ID del proyecto.'
-            : code === 'unavailable' || code === 'network-request-failed'
-            ? 'No se pudo conectar con Firebase. Comprueba la conexión e inténtalo de nuevo.'
-            : `No se pudo sincronizar el stock con Firebase (${code || (txErr instanceof Error ? txErr.message : 'error desconocido')}).`;
+        console.error('[TPVStore] Realtime Database stock transaction failed:', txErr);
+        const message = getInventorySyncErrorMessage(txErr);
         throw new Error(`${message} La venta no se ha registrado.`);
       }
 
