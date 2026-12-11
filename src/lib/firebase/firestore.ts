@@ -17,6 +17,7 @@ export const COLLECTIONS = {
   products: 'products',
   categories: 'categories',
   inventory: 'inventory',
+  inventoryMovements: 'inventoryMovements',
   sales: 'sales',
   tickets: 'tickets',
   orders: 'orders',

@@ -555,30 +555,49 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         fallbackStock: item.maxStock,
       }));
 
-      // 3. Confirm the shared stock deduction in Realtime Database.
+      // 3. Commit shared stock, the sale record, and inventory movements.
       const nextInventoryMap = { ...inventoryMap };
       let updatedInventoryItems: InventoryItem[] | null = null;
 
       try {
         updatedInventoryItems = await commitStockDeductionTransaction(
           stockCheckItems,
-          nowIso
+          nowIso,
+          { type: 'sale', sale }
         );
       } catch (txErr) {
         if (txErr instanceof InsufficientStockError) {
           throw txErr;
         }
         console.error('[TPVStore] Realtime Database stock transaction failed:', txErr);
-        const message = getInventorySyncErrorMessage(txErr);
-        throw new Error(`${message} La venta no se ha registrado.`);
+        throw new Error(getInventorySyncErrorMessage(txErr));
       }
 
-      // 4. Mirror Sale, Ticket & Inventory into IndexedDB + local state + cross-tab broadcast
-      await salesDB.put(sale);
-      await ticketsDB.put(ticket);
+      // Firebase is authoritative once the remote transaction has committed.
+      const localPersistenceErrors: unknown[] = [];
+      try {
+        await salesDB.put(sale);
+      } catch (error) {
+        localPersistenceErrors.push(error);
+      }
+      try {
+        await ticketsDB.put(ticket);
+      } catch (error) {
+        localPersistenceErrors.push(error);
+      }
       for (const invItem of updatedInventoryItems) {
-        await inventoryDB.put(invItem);
+        try {
+          await inventoryDB.put(invItem);
+        } catch (error) {
+          localPersistenceErrors.push(error);
+        }
         nextInventoryMap[invItem.variantId] = invItem.stock;
+      }
+      if (localPersistenceErrors.length > 0) {
+        console.error(
+          '[TPVStore] Sale committed in Firebase, but a local IndexedDB mirror failed:',
+          localPersistenceErrors
+        );
       }
 
       // Sync same-tab catalogStore & instant cross-tab BroadcastChannel

@@ -291,7 +291,11 @@ export default function CheckoutPage() {
 
     let updatedItems: InventoryItem[];
     try {
-      updatedItems = await commitStockDeductionTransaction(stockCheckItems, isoNow);
+      updatedItems = await commitStockDeductionTransaction(
+        stockCheckItems,
+        isoNow,
+        { type: 'order', orderId: newOrder.id }
+      );
     } catch (err) {
       setIsProcessing(false);
       if (err instanceof InsufficientStockError) {
@@ -299,9 +303,7 @@ export default function CheckoutPage() {
         return;
       }
       console.error('[CheckoutPage] Realtime Database stock transaction failed:', err);
-      showToast.error(
-        `${getInventorySyncErrorMessage(err)} El pedido no se ha registrado.`
-      );
+      showToast.error(getInventorySyncErrorMessage(err));
       return;
     }
 

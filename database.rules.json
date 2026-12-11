@@ -2,11 +2,55 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "categories": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      "$categoryId": {
+        ".validate": "newData.hasChildren(['name', 'createdAt']) && newData.child('name').isString() && newData.child('createdAt').isString()"
+      }
+    },
+    "suppliers": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      "$supplierId": {
+        ".validate": "newData.hasChildren(['name', 'createdAt']) && newData.child('name').isString() && newData.child('createdAt').isString()"
+      }
+    },
+    "products": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      ".indexOn": ["sku", "barcode", "categoryId", "supplierId"],
+      "$productId": {
+        ".validate": "newData.hasChildren(['name', 'sku', 'purchasePrice', 'salePrice', 'categoryId', 'supplierId', 'createdAt', 'updatedAt']) && newData.child('name').isString() && newData.child('sku').isString() && newData.child('purchasePrice').isNumber() && newData.child('purchasePrice').val() >= 0 && newData.child('salePrice').isNumber() && newData.child('salePrice').val() >= 0 && newData.child('categoryId').isString() && newData.child('supplierId').isString() && newData.child('createdAt').isString() && newData.child('updatedAt').isString()"
+      }
+    },
     "inventory": {
       ".read": "auth != null",
       ".write": "auth != null",
+      ".indexOn": ["productId", "sku"],
       "$variantId": {
-        ".validate": "newData.hasChildren(['productId', 'variantId', 'sku', 'stock', 'minStock', 'lastUpdated']) && newData.child('productId').isString() && newData.child('variantId').isString() && newData.child('sku').isString() && newData.child('stock').isNumber() && newData.child('stock').val() >= 0 && newData.child('minStock').isNumber() && newData.child('lastUpdated').isString()"
+        ".validate": "newData.hasChildren(['productId', 'sku', 'stock', 'minStock', 'lastUpdated']) && newData.child('productId').isString() && newData.child('sku').isString() && newData.child('stock').isNumber() && newData.child('stock').val() >= 0 && newData.child('minStock').isNumber() && newData.child('minStock').val() >= 0 && newData.child('lastUpdated').isString()"
+      }
+    },
+    "sales": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      ".indexOn": ["date", "status"],
+      "$saleId": {
+        ".validate": "newData.hasChildren(['date', 'total', 'paymentMethod', 'status', 'items']) && newData.child('date').isString() && newData.child('total').isNumber() && newData.child('total').val() >= 0 && newData.child('paymentMethod').isString() && newData.child('status').isString() && newData.child('items').hasChildren()",
+        "items": {
+          "$itemId": {
+            ".validate": "newData.hasChildren(['productId', 'productName', 'sku', 'quantity', 'unitPrice', 'subtotal']) && newData.child('productId').isString() && newData.child('productName').isString() && newData.child('sku').isString() && newData.child('quantity').isNumber() && newData.child('quantity').val() > 0 && newData.child('unitPrice').isNumber() && newData.child('unitPrice').val() >= 0 && newData.child('subtotal').isNumber() && newData.child('subtotal').val() >= 0"
+          }
+        }
+      }
+    },
+    "inventoryMovements": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      ".indexOn": ["productId", "saleId", "date"],
+      "$movementId": {
+        ".validate": "newData.hasChildren(['productId', 'type', 'quantity', 'date']) && newData.child('productId').isString() && (newData.child('type').val() == 'in' || newData.child('type').val() == 'out' || newData.child('type').val() == 'adjustment') && newData.child('quantity').isNumber() && newData.child('quantity').val() > 0 && newData.child('date').isString()"
       }
     }
   }
