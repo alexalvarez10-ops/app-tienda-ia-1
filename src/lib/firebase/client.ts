@@ -1,6 +1,12 @@
 import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import { getAnalytics, isSupported, logEvent, type Analytics } from 'firebase/analytics';
-import { getAuth, type Auth } from 'firebase/auth';
+import {
+  getAuth,
+  onAuthStateChanged,
+  signInAnonymously,
+  type Auth,
+  type User as FirebaseUser,
+} from 'firebase/auth';
 import { getDatabase, type Database } from 'firebase/database';
 import {
   initializeFirestore,
@@ -24,6 +30,40 @@ export const firebaseConfig = {
 const existingApp = getApps().length > 0;
 export const app: FirebaseApp = existingApp ? getApp() : initializeApp(firebaseConfig);
 export const auth: Auth = getAuth(app);
+
+let firebaseAuthBootstrap: Promise<FirebaseUser> | null = null;
+
+export function ensureFirebaseAuthenticated(): Promise<FirebaseUser> {
+  if (auth.currentUser) return Promise.resolve(auth.currentUser);
+  if (firebaseAuthBootstrap) return firebaseAuthBootstrap;
+
+  firebaseAuthBootstrap = new Promise<FirebaseUser>((resolve, reject) => {
+    let unsubscribe = () => {};
+    unsubscribe = onAuthStateChanged(
+      auth,
+      (user) => {
+        unsubscribe();
+        if (user) {
+          resolve(user);
+          return;
+        }
+        void signInAnonymously(auth).then(
+          (credential) => resolve(credential.user),
+          reject
+        );
+      },
+      (error) => {
+        unsubscribe();
+        reject(error);
+      }
+    );
+  }).finally(() => {
+    firebaseAuthBootstrap = null;
+  });
+
+  return firebaseAuthBootstrap;
+}
+
 export const realtimeDatabase: Database = getDatabase(
   app,
   firebaseConfig.databaseURL || undefined

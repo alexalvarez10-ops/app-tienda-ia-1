@@ -8,7 +8,11 @@ import {
   update,
   type Unsubscribe,
 } from 'firebase/database';
-import { firebaseConfig, realtimeDatabase } from './client';
+import {
+  ensureFirebaseAuthenticated,
+  firebaseConfig,
+  realtimeDatabase,
+} from './client';
 import { COLLECTIONS, stripUndefined } from './firestore';
 import type { InventoryItem, Product, Sale } from '@/types';
 
@@ -66,7 +70,10 @@ export function getInventorySyncErrorMessage(error: unknown): string {
     return 'Configura VITE_FIREBASE_DATABASE_URL con la URL de Realtime Database en Firebase.';
   }
   if (/permission_denied|permission denied/i.test(message)) {
-    return 'Firebase ha denegado el acceso al stock. Inicia sesión con una cuenta Firebase y revisa las reglas de Realtime Database.';
+    return 'Firebase ha denegado el acceso al stock. Comprueba que el acceso anónimo esté habilitado en Authentication y que las reglas de Realtime Database permitan usuarios autenticados.';
+  }
+  if (/auth\/operation-not-allowed/i.test(message)) {
+    return 'El acceso anónimo está deshabilitado en Firebase Authentication. Habilítalo en la consola del proyecto para sincronizar el stock.';
   }
   return `No se pudo sincronizar el stock con Firebase: ${message}`;
 }
@@ -78,6 +85,7 @@ export async function seedMissingInventoryFromProducts(
   products: Product[]
 ): Promise<InventoryItem[]> {
   requireDatabaseUrl();
+  await ensureFirebaseAuthenticated();
   const now = new Date().toISOString();
   const missing: InventoryItem[] = [];
   for (const product of products) {
@@ -114,12 +122,14 @@ export async function seedMissingInventoryFromProducts(
 
 export async function fetchInventory(): Promise<InventoryItem[]> {
   requireDatabaseUrl();
+  await ensureFirebaseAuthenticated();
   const snapshot = await get(ref(realtimeDatabase, COLLECTIONS.inventory));
   return toInventoryItems(snapshot.val());
 }
 
 export async function upsertInventoryItem(item: InventoryItem): Promise<void> {
   requireDatabaseUrl();
+  await ensureFirebaseAuthenticated();
   await set(
     ref(realtimeDatabase, `${COLLECTIONS.inventory}/${item.variantId}`),
     stripUndefined(item)
@@ -135,15 +145,36 @@ export function subscribeInventory(
     return () => {};
   }
 
-  return onValue(
-    ref(realtimeDatabase, COLLECTIONS.inventory),
-    (snapshot) => {
-      onData(toInventoryItems(snapshot.val()), { fromCache: false });
-    },
-    (error) => {
-      onError?.(error);
-    }
-  );
+  let cancelled = false;
+  let unsubscribe: Unsubscribe | null = null;
+  void ensureFirebaseAuthenticated()
+    .then(() => {
+      if (cancelled) return;
+      unsubscribe = onValue(
+        ref(realtimeDatabase, COLLECTIONS.inventory),
+        (snapshot) => {
+          onData(toInventoryItems(snapshot.val()), { fromCache: false });
+        },
+        (error) => {
+          onError?.(error);
+        }
+      );
+    })
+    .catch((error: unknown) => {
+      if (cancelled) return;
+      const authError =
+        error instanceof Error ? error : new Error(String(error));
+      if (onError) {
+        onError(authError);
+      } else {
+        console.error('[Firebase Inventory] Could not authenticate subscription:', authError);
+      }
+    });
+
+  return () => {
+    cancelled = true;
+    unsubscribe?.();
+  };
 }
 
 /**
@@ -155,6 +186,7 @@ export async function commitStockDeductionTransaction(
   record: StockDeductionRecord
 ): Promise<InventoryItem[]> {
   requireDatabaseUrl();
+  await ensureFirebaseAuthenticated();
 
   if (items.length === 0) {
     throw new Error('No hay productos para descontar del inventario.');
