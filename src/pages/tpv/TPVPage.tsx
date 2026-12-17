@@ -12,7 +12,7 @@ import PaymentModal from '@/components/tpv/PaymentModal';
 interface ToastNotice {
   id: number;
   message: string;
-  type: 'success' | 'error';
+  type: 'success' | 'error' | 'pending';
 }
 
 export default function TPVPage() {
@@ -32,7 +32,10 @@ export default function TPVPage() {
     };
   }, [startInventorySync]);
 
-  const showToast = (message: string, type: 'success' | 'error' = 'success') => {
+  const showToast = (
+    message: string,
+    type: 'success' | 'error' | 'pending' = 'success'
+  ) => {
     const id = Date.now();
     setToast({ id, message, type });
     window.setTimeout(() => {
@@ -64,7 +67,11 @@ export default function TPVPage() {
         <div className="fixed top-16 right-4 z-50 animate-in fade-in slide-in-from-top-2 duration-200">
           <div
             className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold shadow-lg text-white ${
-              toast.type === 'success' ? 'bg-emerald-600' : 'bg-red-600'
+              toast.type === 'success'
+                ? 'bg-emerald-600'
+                : toast.type === 'pending'
+                  ? 'bg-amber-600'
+                  : 'bg-red-600'
             }`}
           >
             {toast.type === 'success' ? (
@@ -144,8 +151,13 @@ export default function TPVPage() {
       <PaymentModal
         isOpen={isPaymentModalOpen}
         onClose={() => setIsPaymentModalOpen(false)}
-        onSuccessSale={() => {
-          showToast('¡Venta completada con éxito!', 'success');
+        onSuccessSale={(syncStatus) => {
+          showToast(
+            syncStatus === 'saved'
+              ? '¡Venta guardada y confirmada en Firebase!'
+              : 'Venta guardada localmente; pendiente de sincronización.',
+            syncStatus === 'saved' ? 'success' : 'pending'
+          );
         }}
       />
     </div>

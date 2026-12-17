@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback } from 'react';
+import { httpsCallable } from 'firebase/functions';
 import { salesDB, ordersDB, ticketsDB, inventoryDB, configDB } from '@/lib/db/indexedDB';
 import { useCatalogStore } from '@/store/catalogStore';
 import {
   COLLECTIONS,
-  ensureCollectionSeeded,
   fetchCollection,
   fetchDocument,
   mergeById,
@@ -13,7 +13,7 @@ import {
 } from '@/lib/firebase/firestore';
 import {
   getInventorySyncErrorMessage,
-  fetchInventory,
+  seedMissingInventoryFromProducts,
   subscribeInventory,
   upsertInventoryItem,
 } from '@/lib/firebase/inventory';
@@ -21,6 +21,7 @@ import {
   broadcastInventoryUpdate,
   subscribeCrossTabSync,
 } from '@/lib/sync/broadcastSync';
+import { functions } from '@/lib/firebase/client';
 import type {
   Sale,
   Order,
@@ -28,16 +29,20 @@ import type {
   InventoryItem,
   StoreConfig,
   User,
-  UserRole,
   PaymentMethod,
 } from '@/types';
 
 // ============================================================
-// LocalStorage keys for demo persistence / local cache
+// LocalStorage keys used only for offline caches
 // ============================================================
 const LS_PROMOTIONS = 'fs_admin_promotions';
-const LS_USERS = 'fs_admin_users';
 const LS_EXTENDED_CONFIG = 'fs_admin_extended_config';
+const DEMO_SALE_IDS = new Set(
+  Array.from({ length: 6 }, (_, index) => `SALE-100${index + 1}`)
+);
+const DEMO_TICKET_IDS = new Set(
+  Array.from({ length: 6 }, (_, index) => `TKT-100${index + 1}`)
+);
 
 // ============================================================
 // Extended types for Admin features
@@ -69,16 +74,16 @@ export interface ExtendedStoreConfig extends StoreConfig {
 }
 
 export const DEFAULT_EXTENDED_CONFIG: ExtendedStoreConfig = {
-  storeName: 'FASHION STORE',
-  razonSocial: 'Fashion Store Demo, S.L.',
-  nif: 'B-00000000 (DEMOSTRACIÓN)',
-  storeAddress: 'Calle Gran Vía 42',
-  postalCode: '28013',
-  city: 'Madrid',
-  province: 'Madrid',
-  country: 'España',
-  storePhone: '+34 910 000 000',
-  storeEmail: 'contacto@fashionstore-demo.es',
+  storeName: '',
+  razonSocial: '',
+  nif: '',
+  storeAddress: '',
+  postalCode: '',
+  city: '',
+  province: '',
+  country: '',
+  storePhone: '',
+  storeEmail: '',
   currency: 'EUR',
   taxRate: 0.21,
   logoUrl: '',
@@ -91,197 +96,6 @@ export const DEFAULT_EXTENDED_CONFIG: ExtendedStoreConfig = {
     transfer: false,
   },
 };
-
-const SEED_PROMOTIONS: Promotion[] = [
-  {
-    id: 'promo-1',
-    code: 'BIENVENIDO10',
-    type: 'percentage',
-    amount: 10,
-    expiry: '2026-12-31',
-    active: true,
-    description: '10% de descuento en tu primera compra',
-    minPurchase: 30,
-  },
-  {
-    id: 'promo-2',
-    code: 'REBAJAS20',
-    type: 'percentage',
-    amount: 20,
-    expiry: '2026-08-31',
-    active: true,
-    description: '20% de descuento en colección de temporada',
-    minPurchase: 60,
-  },
-  {
-    id: 'promo-3',
-    code: 'ENVIO15',
-    type: 'fixed',
-    amount: 15,
-    expiry: '2026-06-30',
-    active: false,
-    description: '15€ de descuento en pedidos superiores a 100€',
-    minPurchase: 100,
-  },
-];
-
-const SEED_USERS: User[] = [
-  {
-    id: 'usr-1',
-    name: 'Admin Demo',
-    email: 'admin@demo.com',
-    role: 'admin',
-    createdAt: '2025-01-10T09:00:00Z',
-  },
-  {
-    id: 'usr-2',
-    name: 'Laura Martínez',
-    email: 'laura.staff@fashionstore.es',
-    role: 'staff',
-    createdAt: '2025-02-14T10:30:00Z',
-  },
-  {
-    id: 'usr-3',
-    name: 'Carlos Gómez',
-    email: 'carlos.tpv@fashionstore.es',
-    role: 'staff',
-    createdAt: '2025-03-01T11:15:00Z',
-  },
-  {
-    id: 'usr-4',
-    name: 'Sofía Navarro',
-    email: 'sofia.cliente@gmail.com',
-    role: 'customer',
-    createdAt: '2025-04-20T16:45:00Z',
-  },
-];
-
-function buildSeedSales(): Sale[] {
-  const now = new Date();
-  const daysAgo = (d: number, hour = 12) => {
-    const dt = new Date(now);
-    dt.setDate(dt.getDate() - d);
-    dt.setHours(hour, 25, 0, 0);
-    return dt.toISOString();
-  };
-
-  return [
-    {
-      id: 'SALE-1001',
-      items: [
-        { productId: 'prod-001', variantId: 'v-001-2', name: 'Blazer Estructurado Negro', price: 89.95, quantity: 1, size: 'S', color: 'Negro' },
-        { productId: 'prod-004', variantId: 'v-004-1', name: 'Camiseta Básica Blanca', price: 19.95, quantity: 2, size: 'S', color: 'Blanco' },
-      ],
-      subtotal: 107.31,
-      tax: 22.54,
-      discount: 0,
-      total: 129.85,
-      paymentMethod: 'card',
-      staffId: 'usr-2',
-      createdAt: daysAgo(0, 11),
-      ticketId: 'TKT-1001',
-    },
-    {
-      id: 'SALE-1002',
-      items: [
-        { productId: 'prod-002', variantId: 'v-002-2', name: 'Vestido Midi Floral', price: 49.95, quantity: 1, size: 'S', color: 'Floral Rosa' },
-      ],
-      subtotal: 41.28,
-      tax: 8.67,
-      discount: 0,
-      total: 49.95,
-      paymentMethod: 'cash',
-      cashGiven: 50,
-      changeGiven: 0.05,
-      staffId: 'usr-3',
-      createdAt: daysAgo(0, 13),
-      ticketId: 'TKT-1002',
-    },
-    {
-      id: 'SALE-1003',
-      items: [
-        { productId: 'prod-003', variantId: 'v-003-2', name: 'Jeans Slim Fit Azul Oscuro', price: 29.95, quantity: 2, size: '30', color: 'Azul Oscuro' },
-      ],
-      subtotal: 49.50,
-      tax: 10.40,
-      discount: 0,
-      total: 59.90,
-      paymentMethod: 'bizum',
-      staffId: 'usr-2',
-      createdAt: daysAgo(1, 17),
-      ticketId: 'TKT-1003',
-    },
-    {
-      id: 'SALE-1004',
-      items: [
-        { productId: 'prod-001', variantId: 'v-001-3', name: 'Blazer Estructurado Negro', price: 89.95, quantity: 1, size: 'M', color: 'Negro' },
-      ],
-      subtotal: 74.34,
-      tax: 15.61,
-      discount: 0,
-      total: 89.95,
-      paymentMethod: 'card',
-      staffId: 'usr-1',
-      createdAt: daysAgo(2, 16),
-      ticketId: 'TKT-1004',
-    },
-    {
-      id: 'SALE-1005',
-      items: [
-        { productId: 'prod-004', variantId: 'v-004-1', name: 'Camiseta Básica Blanca', price: 19.95, quantity: 3, size: 'S', color: 'Blanco' },
-        { productId: 'prod-002', variantId: 'v-002-3', name: 'Vestido Midi Floral', price: 49.95, quantity: 1, size: 'M', color: 'Floral Rosa' },
-      ],
-      subtotal: 90.74,
-      tax: 19.06,
-      discount: 0,
-      total: 109.80,
-      paymentMethod: 'card',
-      staffId: 'usr-3',
-      createdAt: daysAgo(3, 18),
-      ticketId: 'TKT-1005',
-    },
-    {
-      id: 'SALE-1006',
-      items: [
-        { productId: 'prod-003', variantId: 'v-003-3', name: 'Jeans Slim Fit Azul Oscuro', price: 29.95, quantity: 1, size: '32', color: 'Azul Oscuro' },
-      ],
-      subtotal: 24.75,
-      tax: 5.20,
-      discount: 0,
-      total: 29.95,
-      paymentMethod: 'cash',
-      cashGiven: 30,
-      changeGiven: 0.05,
-      staffId: 'usr-2',
-      createdAt: daysAgo(5, 12),
-      ticketId: 'TKT-1006',
-    },
-  ];
-}
-
-function buildTicketsFromSales(sales: Sale[]): Ticket[] {
-  return sales.map((s, idx) => ({
-    id: s.ticketId || `TKT-${1001 + idx}`,
-    saleId: s.id,
-    lines: s.items.map((item) => ({
-      description: `${item.name} (${item.size}/${item.color})`,
-      quantity: item.quantity,
-      unitPrice: item.price,
-      total: Number((item.price * item.quantity).toFixed(2)),
-    })),
-    subtotal: s.subtotal,
-    tax: s.tax,
-    total: s.total,
-    paymentMethod: s.paymentMethod,
-    cashGiven: s.cashGiven,
-    changeGiven: s.changeGiven,
-    staffName: s.staffId === 'usr-1' ? 'Admin Demo' : s.staffId === 'usr-2' ? 'Laura Martínez' : 'Carlos Gómez',
-    storeName: 'FASHION STORE',
-    storeAddress: 'Calle Gran Vía 42, 28013 Madrid',
-    createdAt: s.createdAt,
-    printed: true,
-  }));
-}
 
 // ============================================================
 // 1. useProducts Hook (Products + Categories CRUD synced with Firebase)
@@ -340,11 +154,6 @@ export function useSales() {
     setLoading(true);
     setError(null);
     try {
-      const demoSaleIds = new Set(buildSeedSales().map((sale) => sale.id));
-      const demoTicketIds = new Set(
-        buildTicketsFromSales(buildSeedSales()).map((ticket) => ticket.id)
-      );
-
       const [localSales, localOrders, localTickets] = await Promise.all([
         salesDB.getAll(),
         ordersDB.getAll(),
@@ -376,12 +185,17 @@ export function useSales() {
         console.warn('[useSales] Firestore fetch failed, using IndexedDB cache:', fbErr);
       }
 
-      const filteredSales = mergedSales.filter((sale) => !demoSaleIds.has(sale.id));
-      const filteredTickets = mergedTickets.filter((ticket) => !demoTicketIds.has(ticket.id));
-
-      setSales(filteredSales.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      setSales(
+        mergedSales
+          .filter((sale) => !DEMO_SALE_IDS.has(sale.id))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
       setOrders(mergedOrders.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-      setTickets(filteredTickets.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      setTickets(
+        mergedTickets
+          .filter((ticket) => !DEMO_TICKET_IDS.has(ticket.id))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
     } catch (err) {
       console.error('[useSales] Error loading sales:', err);
       setError('No se pudieron cargar las ventas guardadas.');
@@ -395,15 +209,10 @@ export function useSales() {
   }, [refresh]);
 
   useEffect(() => {
-    const demoSaleIds = new Set(buildSeedSales().map((sale) => sale.id));
-    const demoTicketIds = new Set(
-      buildTicketsFromSales(buildSeedSales()).map((ticket) => ticket.id)
-    );
-
     const unsubSales = subscribeCollection<Sale>(COLLECTIONS.sales, (remoteSales) => {
       setSales((prev) =>
         mergeById(prev, remoteSales, (s) => s.id)
-          .filter((sale) => !demoSaleIds.has(sale.id))
+          .filter((sale) => !DEMO_SALE_IDS.has(sale.id))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     });
@@ -417,7 +226,7 @@ export function useSales() {
     const unsubTickets = subscribeCollection<Ticket>(COLLECTIONS.tickets, (remoteTickets) => {
       setTickets((prev) =>
         mergeById(prev, remoteTickets, (t) => t.id)
-          .filter((ticket) => !demoTicketIds.has(ticket.id))
+          .filter((ticket) => !DEMO_TICKET_IDS.has(ticket.id))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     });
@@ -522,14 +331,14 @@ export function useInventory() {
       }
 
       try {
-        const remoteItems = await fetchInventory();
+        const remoteItems = await seedMissingInventoryFromProducts(products);
         for (const item of remoteItems) {
           map[item.variantId] = item;
           await inventoryDB.put(item);
         }
         setSyncError(null);
       } catch (fbErr) {
-        console.warn('[useInventory] Realtime Database sync skipped:', fbErr);
+        console.warn('[useInventory] Firestore sync skipped:', fbErr);
         setSyncError(getInventorySyncErrorMessage(fbErr));
       }
 
@@ -540,7 +349,7 @@ export function useInventory() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [products]);
 
   useEffect(() => {
     void loadInventory();
@@ -568,7 +377,7 @@ export function useInventory() {
         });
       },
       (err) => {
-        console.error('[useInventory] Realtime Database subscription error:', err);
+        console.error('[useInventory] Firestore subscription error:', err);
         setSyncError(getInventorySyncErrorMessage(err));
       }
     );
@@ -615,7 +424,7 @@ export function useInventory() {
         location: existing?.location ?? 'Tienda Principal',
         lastUpdated: now,
       };
-      await upsertInventoryItem(item);
+      const syncStatus = await upsertInventoryItem(item);
       await inventoryDB.put(item);
       setSyncError(null);
       setInventoryMap((prev) => ({ ...prev, [variantId]: item }));
@@ -623,6 +432,7 @@ export function useInventory() {
         inventoryMap: { ...state.inventoryMap, [variantId]: item },
       }));
       broadcastInventoryUpdate([item]);
+      return syncStatus;
     },
     [products, inventoryMap]
   );
@@ -694,9 +504,10 @@ export function useConfig() {
     localStorage.setItem(LS_EXTENDED_CONFIG, JSON.stringify(next));
 
     try {
-      await upsertDocument(COLLECTIONS.config, 'store', next);
+      return await upsertDocument(COLLECTIONS.config, 'store', next);
     } catch (fbErr) {
-      console.warn('[useConfig] Failed to save config to Firestore:', fbErr);
+      console.error('[useConfig] Failed to save config to Firestore:', fbErr);
+      throw fbErr;
     }
   }, []);
 
@@ -707,31 +518,20 @@ export function useConfig() {
 // 5. usePromotions Hook
 // ============================================================
 export function usePromotions() {
-  const [promotions, setPromotions] = useState<Promotion[]>(() => {
-    try {
-      const saved = localStorage.getItem(LS_PROMOTIONS);
-      return saved ? (JSON.parse(saved) as Promotion[]) : SEED_PROMOTIONS;
-    } catch {
-      return SEED_PROMOTIONS;
-    }
-  });
+  const [promotions, setPromotions] = useState<Promotion[]>([]);
 
   useEffect(() => {
-    let unsub: (() => void) | undefined;
-    (async () => {
-      try {
-        await ensureCollectionSeeded(COLLECTIONS.promotions, SEED_PROMOTIONS, (p) => p.id);
-        unsub = subscribeCollection<Promotion>(COLLECTIONS.promotions, (remote) => {
-          if (remote.length > 0) {
-            setPromotions(remote);
-            localStorage.setItem(LS_PROMOTIONS, JSON.stringify(remote));
-          }
-        });
-      } catch (err) {
-        console.warn('[usePromotions] Firestore sync skipped:', err);
-      }
-    })();
-    return () => unsub?.();
+    return subscribeCollection<Promotion>(
+      COLLECTIONS.promotions,
+      (remote) => {
+        const actual = remote.filter((promotion) =>
+          !['promo-1', 'promo-2', 'promo-3'].includes(promotion.id)
+        );
+        setPromotions(actual);
+        localStorage.setItem(LS_PROMOTIONS, JSON.stringify(actual));
+      },
+      (err) => console.error('[usePromotions] Firestore subscription failed:', err)
+    );
   }, []);
 
   const persist = (next: Promotion[]) => {
@@ -783,67 +583,39 @@ export function usePromotions() {
 // 6. useUsers Hook
 // ============================================================
 export function useUsers() {
-  const [users, setUsers] = useState<User[]>(() => {
-    try {
-      const saved = localStorage.getItem(LS_USERS);
-      return saved ? (JSON.parse(saved) as User[]) : SEED_USERS;
-    } catch {
-      return SEED_USERS;
-    }
-  });
+  const [users, setUsers] = useState<User[]>([]);
 
   useEffect(() => {
-    let unsub: (() => void) | undefined;
-    (async () => {
-      try {
-        await ensureCollectionSeeded(COLLECTIONS.users, SEED_USERS, (u) => u.id);
-        unsub = subscribeCollection<User>(COLLECTIONS.users, (remote) => {
-          if (remote.length > 0) {
-            setUsers(remote);
-            localStorage.setItem(LS_USERS, JSON.stringify(remote));
-          }
-        });
-      } catch (err) {
-        console.warn('[useUsers] Firestore sync skipped:', err);
-      }
-    })();
-    return () => unsub?.();
+    return subscribeCollection<User>(
+      COLLECTIONS.users,
+      (remote) => {
+        const actual = remote.filter((user) => user.role === 'staff' || user.role === 'admin');
+        setUsers(actual);
+      },
+      (err) => console.error('[useUsers] Firestore subscription failed:', err)
+    );
   }, []);
 
-  const persist = (next: User[]) => {
-    setUsers(next);
-    localStorage.setItem(LS_USERS, JSON.stringify(next));
+  const addUser = async (data: { name: string; email: string; password: string }) => {
+    const createStaffAccount = httpsCallable<
+      typeof data,
+      User
+    >(functions, 'createStaffAccount');
+    const result = await createStaffAccount(data);
+    setUsers((current) => [result.data, ...current.filter((user) => user.id !== result.data.id)]);
+    return result.data;
   };
 
-  const addUser = (data: { name: string; email: string; role: UserRole }) => {
-    const newUser: User = {
-      id: `usr-${Date.now()}`,
-      name: data.name,
-      email: data.email,
-      role: data.role,
-      createdAt: new Date().toISOString(),
-    };
-    persist([newUser, ...users]);
-    void upsertDocument(COLLECTIONS.users, newUser.id, newUser).catch(console.warn);
+  const setUserActive = async (userId: string, active: boolean) => {
+    const setStaffAccountActive = httpsCallable<
+      { userId: string; active: boolean },
+      { userId: string; active: boolean }
+    >(functions, 'setStaffAccountActive');
+    await setStaffAccountActive({ userId, active });
+    setUsers((current) =>
+      current.map((user) => (user.id === userId ? { ...user, active } : user))
+    );
   };
 
-  const updateUserRole = (id: string, role: UserRole) => {
-    let updatedUser: User | undefined;
-    const next = users.map((u) => {
-      if (u.id !== id) return u;
-      updatedUser = { ...u, role };
-      return updatedUser;
-    });
-    persist(next);
-    if (updatedUser) {
-      void upsertDocument(COLLECTIONS.users, id, updatedUser).catch(console.warn);
-    }
-  };
-
-  const deleteUser = (id: string) => {
-    persist(users.filter((u) => u.id !== id));
-    void removeDocument(COLLECTIONS.users, id).catch(console.warn);
-  };
-
-  return { users, addUser, updateUserRole, deleteUser };
+  return { users, addUser, setUserActive };
 }

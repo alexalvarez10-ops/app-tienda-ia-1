@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, Sparkles } from 'lucide-react';
-import { categories as mockCategories } from '@/data/mockData';
+import { useCatalogStore } from '@/store/catalogStore';
 import { cn } from '@/utils/cn';
 
 export interface CategoryGridProps {
@@ -8,41 +8,12 @@ export interface CategoryGridProps {
   className?: string;
 }
 
-const HOME_CARDS = [
-  {
-    id: 'cat-1',
-    name: 'Mujer',
-    slug: 'mujer',
-    subtitle: 'Sastrería, vestidos & abrigos',
-    imageUrl: mockCategories.find((c) => c.slug === 'mujer')?.imageUrl,
-  },
-  {
-    id: 'cat-2',
-    name: 'Hombre',
-    slug: 'hombre',
-    subtitle: 'Esenciales, denim & punto',
-    imageUrl: mockCategories.find((c) => c.slug === 'hombre')?.imageUrl,
-  },
-  {
-    id: 'cat-3',
-    name: 'Niños',
-    slug: 'ninos',
-    subtitle: 'Comodidad para el día a día',
-    imageUrl: mockCategories.find((c) => c.slug === 'ninos')?.imageUrl,
-  },
-  {
-    id: 'cat-4',
-    name: 'Hogar & Accesorios',
-    slug: 'accesorios',
-    subtitle: 'Bolsos, piel & detalles',
-    imageUrl: mockCategories.find((c) => c.slug === 'accesorios')?.imageUrl,
-  },
-];
-
 export function CategoryGrid({
   title = 'Comprar por categoría',
   className,
 }: CategoryGridProps) {
+  const categories = useCatalogStore((state) => state.categories);
+
   return (
     <section className={cn('mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8', className)}>
       <div className="mb-8 flex items-end justify-between">
@@ -63,7 +34,7 @@ export function CategoryGrid({
       </div>
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4 lg:gap-6">
-        {HOME_CARDS.map((cat) => (
+        {categories.map((cat) => (
           <Link
             key={cat.id}
             to={`/tienda/category/${cat.slug}`}
@@ -89,9 +60,11 @@ export function CategoryGrid({
                 <h3 className="text-base sm:text-lg font-bold uppercase tracking-wider">
                   {cat.name}
                 </h3>
-                <p className="mt-0.5 hidden text-xs text-gray-200 sm:block">
-                  {cat.subtitle}
-                </p>
+                {cat.description && (
+                  <p className="mt-0.5 hidden text-xs text-gray-200 sm:block">
+                    {cat.description}
+                  </p>
+                )}
               </div>
               <span className="flex h-8 w-8 items-center justify-center bg-white text-black transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5">
                 <ArrowUpRight className="h-4 w-4" />

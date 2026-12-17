@@ -2,17 +2,19 @@ import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import { getAnalytics, isSupported, logEvent, type Analytics } from 'firebase/analytics';
 import {
   getAuth,
-  onAuthStateChanged,
   signInAnonymously,
   type Auth,
   type User as FirebaseUser,
 } from 'firebase/auth';
-import { getDatabase, type Database } from 'firebase/database';
 import {
   initializeFirestore,
   getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
+import { getFunctions, type Functions } from 'firebase/functions';
+import { getStorage, type FirebaseStorage } from 'firebase/storage';
 
 export const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'AIzaSyBPKQUqMugLKJTO7cl09CGgywq-dO3IOk0',
@@ -31,57 +33,36 @@ const existingApp = getApps().length > 0;
 export const app: FirebaseApp = existingApp ? getApp() : initializeApp(firebaseConfig);
 export const auth: Auth = getAuth(app);
 
-let firebaseAuthBootstrap: Promise<FirebaseUser> | null = null;
-
-export function ensureFirebaseAuthenticated(): Promise<FirebaseUser> {
-  if (auth.currentUser) return Promise.resolve(auth.currentUser);
-  if (firebaseAuthBootstrap) return firebaseAuthBootstrap;
-
-  firebaseAuthBootstrap = new Promise<FirebaseUser>((resolve, reject) => {
-    let unsubscribe = () => {};
-    unsubscribe = onAuthStateChanged(
-      auth,
-      (user) => {
-        unsubscribe();
-        if (user) {
-          resolve(user);
-          return;
-        }
-        void signInAnonymously(auth).then(
-          (credential) => resolve(credential.user),
-          reject
-        );
-      },
-      (error) => {
-        unsubscribe();
-        reject(error);
-      }
-    );
-  }).finally(() => {
-    firebaseAuthBootstrap = null;
-  });
-
-  return firebaseAuthBootstrap;
+export async function ensureCheckoutIdentity(): Promise<FirebaseUser> {
+  if (auth.currentUser) return auth.currentUser;
+  const credential = await signInAnonymously(auth);
+  return credential.user;
 }
-
-export const realtimeDatabase: Database = getDatabase(
-  app,
-  firebaseConfig.databaseURL || undefined
-);
 
 function initDb(firebaseApp: FirebaseApp): Firestore {
   try {
     return initializeFirestore(firebaseApp, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
       ignoreUndefinedProperties: true,
       experimentalAutoDetectLongPolling: true,
     });
-  } catch {
-    // Already initialized (e.g. Vite HMR)
-    return getFirestore(firebaseApp);
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === 'failed-precondition' || code === 'already-exists') {
+      return getFirestore(firebaseApp);
+    }
+    throw error;
   }
 }
 
 export const db: Firestore = initDb(app);
+export const storage: FirebaseStorage = getStorage(app);
+export const functions: Functions = getFunctions(
+  app,
+  import.meta.env.VITE_FIREBASE_FUNCTIONS_REGION || 'europe-west1'
+);
 
 let analyticsInstance: Analytics | null = null;
 const analyticsReady: Promise<Analytics | null> =

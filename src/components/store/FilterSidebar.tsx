@@ -1,5 +1,5 @@
 import { X } from 'lucide-react';
-import { categories as mockCategories } from '@/data/mockData';
+import { useCatalogStore } from '@/store/catalogStore';
 import { RangeSlider } from '@/components/ui/RangeSlider';
 import { ColorSwatch } from '@/components/ui/ColorSwatch';
 import { Button } from '@/components/ui/Button';
@@ -36,6 +36,7 @@ export function FilterSidebar({
   onCloseMobile,
   hideCategoryFilter = false,
 }: FilterSidebarProps) {
+  const categories = useCatalogStore((state) => state.categories);
   const toggleSize = (size: string) => {
     const exists = filters.sizes.includes(size);
     const nextSizes = exists
@@ -88,7 +89,7 @@ export function FilterSidebar({
                 Todas las categorías
               </button>
             </li>
-            {mockCategories.map((cat) => (
+            {categories.map((cat) => (
               <li key={cat.id}>
                 <button
                   type="button"

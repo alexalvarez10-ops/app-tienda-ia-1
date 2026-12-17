@@ -16,7 +16,7 @@ import { generateTPVTicket, type GeneratedTPVTicket } from '@/lib/pdf/generateTP
 interface PaymentModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccessSale?: () => void;
+  onSuccessSale?: (syncStatus: 'saved' | 'queued') => void;
 }
 
 export default function PaymentModal({
@@ -38,11 +38,12 @@ export default function PaymentModal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [completedTicket, setCompletedTicket] = useState<GeneratedTPVTicket | null>(null);
   const [ticketId, setTicketId] = useState<string>('');
+  const [syncQueued, setSyncQueued] = useState(false);
 
   if (!isOpen) return null;
 
-  const staffId = user?.id || 'staff-demo-1';
-  const staffName = user?.name || 'Cajero Demo';
+  const staffId = user?.id ?? '';
+  const staffName = user?.name ?? '';
 
   const isCash = paymentMethod === 'cash';
   const canConfirmCash = isCash ? cashGiven >= total : true;
@@ -52,20 +53,18 @@ export default function PaymentModal({
     setIsProcessing(true);
 
     try {
-      // Simulated processing delay for card/bizum or general feel
-      if (paymentMethod === 'card' || paymentMethod === 'bizum') {
-        await new Promise((resolve) => setTimeout(resolve, 900));
-      } else {
-        await new Promise((resolve) => setTimeout(resolve, 350));
+      if (!user || user.active !== true || !['admin', 'staff'].includes(user.role)) {
+        throw new Error('Inicia sesión con una cuenta de personal activa para vender.');
       }
 
-      const { sale, ticket } = await completeSale(staffId, staffName);
+      const { sale, ticket, syncStatus } = await completeSale(staffId, staffName);
       const generated = generateTPVTicket(ticket, sale);
 
       setCompletedTicket(generated);
       setTicketId(ticket.id);
+      setSyncQueued(syncStatus === 'queued');
       setIsProcessing(false);
-      onSuccessSale?.();
+      onSuccessSale?.(syncStatus);
     } catch (err: unknown) {
       setIsProcessing(false);
       const msg = err instanceof Error ? err.message : 'Error al procesar la venta';
@@ -79,6 +78,7 @@ export default function PaymentModal({
       resetLastSale();
       setCompletedTicket(null);
       setTicketId('');
+      setSyncQueued(false);
     }
     setErrorMessage(null);
     onClose();
@@ -98,7 +98,11 @@ export default function PaymentModal({
         <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between">
           <div>
             <h3 className="text-base font-bold text-gray-900">
-              {completedTicket ? '¡Cobro completado!' : 'Procesar Cobro'}
+              {completedTicket
+                ? syncQueued
+                  ? 'Venta pendiente de sincronización'
+                  : '¡Cobro completado!'
+                : 'Procesar Cobro'}
             </h3>
             <p className="text-xs text-gray-500">
               {completedTicket ? `Ticket ${ticketId}` : 'Terminal Punto de Venta'}
@@ -258,16 +262,28 @@ export default function PaymentModal({
           ) : (
             /* Success State */
             <div className="text-center py-4 space-y-4">
-              <div className="w-14 h-14 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-8 h-8" />
+              <div
+                className={`w-14 h-14 rounded-full flex items-center justify-center mx-auto ${
+                  syncQueued
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-emerald-100 text-emerald-600'
+                }`}
+              >
+                {syncQueued ? (
+                  <AlertTriangle className="w-8 h-8" />
+                ) : (
+                  <CheckCircle2 className="w-8 h-8" />
+                )}
               </div>
 
               <div>
                 <h4 className="text-lg font-bold text-gray-900">
-                  Venta registrada con éxito
+                  {syncQueued ? 'Venta guardada localmente' : 'Venta registrada con éxito'}
                 </h4>
                 <p className="text-xs text-gray-500 mt-1">
-                  Inventario actualizado y ticket registrado en el sistema.
+                  {syncQueued
+                    ? 'Se sincronizará con Firebase al recuperar la conexión. El stock global se confirmará entonces.'
+                    : 'Inventario actualizado y ticket registrado en Firebase.'}
                 </p>
               </div>
 

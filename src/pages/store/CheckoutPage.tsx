@@ -14,10 +14,11 @@ import { v4 as uuidv4 } from 'uuid';
 import { useCartStore } from '@/store/cartStore';
 import { useCatalogStore } from '@/store/catalogStore';
 import { inventoryDB, ordersDB } from '@/lib/db/indexedDB';
-import { trackEvent } from '@/lib/firebase/client';
+import { ensureCheckoutIdentity, trackEvent } from '@/lib/firebase/client';
 import {
   InsufficientStockError,
   commitStockDeductionTransaction,
+  fetchInventory,
   getInventorySyncErrorMessage,
   type StockCheckItem,
 } from '@/lib/firebase/inventory';
@@ -73,6 +74,7 @@ interface ConfirmedOrderSnapshot {
   buyer: BuyerForm;
   paymentMethod: DemoPaymentOption;
   paymentLabel: string;
+  syncStatus: 'saved' | 'queued';
 }
 
 const INITIAL_BUYER: BuyerForm = {
@@ -218,8 +220,14 @@ export default function CheckoutPage() {
     e.preventDefault();
     setIsProcessing(true);
 
-    // Brief simulated processing delay
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    let customerId: string;
+    try {
+      customerId = (await ensureCheckoutIdentity()).uid;
+    } catch (error) {
+      setIsProcessing(false);
+      showToast.error(getInventorySyncErrorMessage(error));
+      return;
+    }
 
     const orderNumber = generateOrderNumber();
     const now = new Date();
@@ -238,10 +246,16 @@ export default function CheckoutPage() {
       buyer: { ...buyer },
       paymentMethod: paymentOption,
       paymentLabel: PAYMENT_LABELS[paymentOption],
+      syncStatus: 'queued',
     };
 
     const newOrder: Order = {
       id: uuidv4(),
+      customerId,
+      customerEmail: buyer.email,
+      discountCode: discount?.code,
+      discount: discountAmount,
+      shippingCost,
       items: items.map((i) => ({
         productId: i.productId,
         variantId: i.variantId,
@@ -255,7 +269,7 @@ export default function CheckoutPage() {
       subtotal,
       tax: taxAmount,
       total: finalTotal,
-      status: 'confirmed',
+      status: 'pending',
       paymentMethod: mapToStorePaymentMethod(paymentOption),
       shippingAddress: {
         fullName: `${buyer.nombre} ${buyer.apellidos}`.trim(),
@@ -267,7 +281,7 @@ export default function CheckoutPage() {
       },
       createdAt: isoNow,
       updatedAt: isoNow,
-      notes: `Pedido DEMO ${orderNumber} · Pago: ${PAYMENT_LABELS[paymentOption]}`,
+      notes: `Pedido ${orderNumber} · Pago: ${PAYMENT_LABELS[paymentOption]}`,
     };
 
     const catalogProducts = useCatalogStore.getState().products;
@@ -276,7 +290,7 @@ export default function CheckoutPage() {
       const product = catalogProducts.find((p) => p.id === cartItem.productId);
       const variant = product?.variants.find((v) => v.id === cartItem.variantId);
       const fallbackStock =
-        catalogInventory[cartItem.variantId]?.stock ?? variant?.stock ?? cartItem.quantity;
+        catalogInventory[cartItem.variantId]?.stock ?? variant?.stock ?? 0;
       return {
         productId: cartItem.productId,
         variantId: cartItem.variantId,
@@ -290,12 +304,15 @@ export default function CheckoutPage() {
     });
 
     let updatedItems: InventoryItem[];
+    let syncStatus: 'saved' | 'queued';
     try {
-      updatedItems = await commitStockDeductionTransaction(
+      const commit = await commitStockDeductionTransaction(
         stockCheckItems,
         isoNow,
-        { type: 'order', orderId: newOrder.id }
+        { type: 'order', order: newOrder }
       );
+      updatedItems = commit.items;
+      syncStatus = commit.syncStatus;
     } catch (err) {
       setIsProcessing(false);
       if (err instanceof InsufficientStockError) {
@@ -307,10 +324,28 @@ export default function CheckoutPage() {
       return;
     }
 
-    for (const invItem of updatedItems) {
-      await inventoryDB.put(invItem);
+    newOrder.status = syncStatus === 'saved' ? 'confirmed' : 'pending';
+    if (syncStatus === 'saved') {
+      try {
+        const remoteItems = await fetchInventory();
+        updatedItems = remoteItems.filter((item) =>
+          updatedItems.some((updated) => updated.variantId === item.variantId)
+        );
+      } catch (error) {
+        console.warn('[CheckoutPage] Could not refresh committed stock:', error);
+      }
     }
-    await ordersDB.put(newOrder);
+
+    const localCacheResults = await Promise.allSettled([
+      ...updatedItems.map((invItem) => inventoryDB.put(invItem)),
+      ordersDB.put(newOrder),
+    ]);
+    const localCacheErrors = localCacheResults.filter(
+      (result) => result.status === 'rejected'
+    );
+    if (localCacheErrors.length > 0) {
+      console.error('[CheckoutPage] Firestore order saved, but local cache failed:', localCacheErrors);
+    }
     useCatalogStore.setState((state) => {
       const nextMap = { ...state.inventoryMap };
       for (const invItem of updatedItems) {
@@ -334,7 +369,7 @@ export default function CheckoutPage() {
     }
 
     clearCart();
-    setConfirmedOrder(snapshot);
+    setConfirmedOrder({ ...snapshot, syncStatus });
     setIsProcessing(false);
     setStep(4);
   };

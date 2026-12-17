@@ -1,8 +1,12 @@
 import { useMemo, useState } from 'react';
-import { Download, RefreshCw, Search, ShoppingBag } from 'lucide-react';
+import { Download, RefreshCw, RotateCcw, Search, ShoppingBag } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { showToast } from '@/components/ui/Toast';
 import { useSales } from '@/hooks/useAdmin';
+import { Modal } from '@/components/ui/Modal';
+import { inventoryDB } from '@/lib/db/indexedDB';
+import { broadcastInventoryUpdate } from '@/lib/sync/broadcastSync';
+import { registerSaleReturn } from '@/lib/firebase/inventory';
 import { generateTPVTicket } from '@/lib/pdf/generateTPVTicket';
 import type { PaymentMethod, Sale, Ticket } from '@/types';
 
@@ -33,6 +37,9 @@ export default function AdminOrders() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [query, setQuery] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const [returningSale, setReturningSale] = useState<Sale | null>(null);
+  const [returnQuantities, setReturnQuantities] = useState<Record<string, number>>({});
+  const [isReturning, setIsReturning] = useState(false);
   const activeTab = searchParams.get('tab') === 'tickets' ? 'tickets' : 'sales';
   const ticketBySale = useMemo(
     () => new Map(tickets.map((ticket) => [ticket.saleId, ticket])),
@@ -80,6 +87,35 @@ export default function AdminOrders() {
     }
   };
 
+  const handleReturn = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!returningSale) return;
+    const items = Object.entries(returnQuantities)
+      .filter(([, quantity]) => quantity > 0)
+      .map(([variantId, quantity]) => ({ variantId, quantity }));
+    if (items.length === 0) {
+      showToast.error('Indica al menos una unidad para devolver.');
+      return;
+    }
+
+    setIsReturning(true);
+    try {
+      const inventory = await registerSaleReturn(returningSale.id, items);
+      await Promise.all(inventory.map((item) => inventoryDB.put(item)));
+      broadcastInventoryUpdate(inventory);
+      showToast.success('Devolución registrada; inventario e historial actualizados.');
+      setReturningSale(null);
+      setReturnQuantities({});
+      await handleRefresh();
+    } catch (error) {
+      showToast.error(
+        error instanceof Error ? error.message : 'No se pudo registrar la devolución.'
+      );
+    } finally {
+      setIsReturning(false);
+    }
+  };
+
   const downloadTicket = (ticket: Ticket, sale?: Sale) => {
     try {
       generateTPVTicket(ticket, sale).download();
@@ -94,11 +130,11 @@ export default function AdminOrders() {
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-xs font-medium uppercase tracking-[0.18em] text-gray-400">
-            Operaciones guardadas en este dispositivo
+            Operaciones sincronizadas con Firebase
           </p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight text-gray-950">Ventas TPV</h1>
           <p className="mt-1 text-sm text-gray-500">
-            Compras completadas desde el terminal y sus tickets de demostración.
+            Ventas registradas desde el terminal y sus tickets.
           </p>
         </div>
         <button
@@ -187,14 +223,15 @@ export default function AdminOrders() {
                   <th className="px-5 py-3">Pago</th>
                   <th className="px-5 py-3 text-right">Total</th>
                   <th className="px-5 py-3 text-right">Ticket</th>
+                  <th className="px-5 py-3 text-right">Devolución</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {loading ? (
-                  <tr><td colSpan={7} className="px-5 py-12 text-center text-gray-500">Cargando compras guardadas…</td></tr>
+                  <tr><td colSpan={8} className="px-5 py-12 text-center text-gray-500">Cargando ventas guardadas…</td></tr>
                 ) : filteredSales.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-5 py-12 text-center">
+                    <td colSpan={8} className="px-5 py-12 text-center">
                       <ShoppingBag className="mx-auto h-8 w-8 text-gray-300" />
                       <p className="mt-3 font-medium text-gray-700">
                         {sales.length === 0 ? 'Todavía no hay compras del TPV.' : 'No hay ventas que coincidan con la búsqueda.'}
@@ -239,6 +276,27 @@ export default function AdminOrders() {
                             PDF
                           </button>
                         ) : <span className="text-xs text-gray-400">Sin ticket</span>}
+                      </td>
+                      <td className="px-5 py-4 text-right">
+                        {sale.status === 'completed' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReturningSale(sale);
+                              setReturnQuantities(
+                                Object.fromEntries(
+                                  sale.items.map((item) => [item.variantId, 0])
+                                )
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-100"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            Devolver
+                          </button>
+                        ) : (
+                          <span className="text-xs text-amber-700">Pendiente</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -293,9 +351,61 @@ export default function AdminOrders() {
           )}
         </div>
         <div className="border-t border-gray-100 px-5 py-3 text-xs text-gray-400">
-          Historial local de ventas simuladas. Tickets y pagos sin validez fiscal ni bancaria.
+          Las devoluciones quedan registradas con una clave idempotente y un movimiento de entrada.
         </div>
       </section>
+
+      <Modal
+        isOpen={Boolean(returningSale)}
+        onClose={() => {
+          if (!isReturning) setReturningSale(null);
+        }}
+        title={`Devolución · ${returningSale?.ticketId ?? ''}`}
+        maxWidthClass="max-w-xl"
+      >
+        {returningSale && (
+          <form onSubmit={(event) => void handleReturn(event)} className="space-y-5">
+            <p className="text-sm text-gray-600">
+              Indica las unidades que vuelven al inventario. Firebase verificará los límites contra
+              las devoluciones previas de esta venta.
+            </p>
+            <div className="divide-y divide-gray-100">
+              {returningSale.items.map((item, index) => (
+                <label
+                  key={`${item.variantId}-${index}`}
+                  className="flex items-center justify-between gap-4 py-3 text-sm"
+                >
+                  <span>
+                    {item.name} · {item.size} / {item.color}
+                    <span className="ml-2 text-xs text-gray-500">vendidas: {item.quantity}</span>
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={item.quantity}
+                    step={1}
+                    value={returnQuantities[item.variantId] ?? 0}
+                    onChange={(event) =>
+                      setReturnQuantities((current) => ({
+                        ...current,
+                        [item.variantId]: Number(event.target.value),
+                      }))
+                    }
+                    className="w-20 rounded border border-gray-300 px-2 py-1"
+                  />
+                </label>
+              ))}
+            </div>
+            <button
+              type="submit"
+              disabled={isReturning}
+              className="btn-primary disabled:opacity-50"
+            >
+              {isReturning ? 'Registrando…' : 'Confirmar devolución'}
+            </button>
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }

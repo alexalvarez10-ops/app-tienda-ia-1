@@ -24,13 +24,16 @@ export default function SaleSummary() {
   const setPaymentMethod = useTPVStore((s) => s.setPaymentMethod);
 
   const [codeInput, setCodeInput] = useState('');
+  const [isValidating, setIsValidating] = useState(false);
 
-  const handleApplyCode = (e: FormEvent) => {
+  const handleApplyCode = async (e: FormEvent) => {
     e.preventDefault();
     if (!codeInput.trim()) return;
-    const ok = applyDiscountCode(codeInput);
-    if (ok) {
-      setCodeInput('');
+    setIsValidating(true);
+    try {
+      if (await applyDiscountCode(codeInput)) setCodeInput('');
+    } finally {
+      setIsValidating(false);
     }
   };
 
@@ -61,15 +64,16 @@ export default function SaleSummary() {
                 type="text"
                 value={codeInput}
                 onChange={(e) => setCodeInput(e.target.value)}
-                placeholder="Código descuento (ej. PROMO10)"
+                placeholder="Código de promoción"
                 className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-md focus:outline-none focus:border-black uppercase"
               />
             </div>
             <button
               type="submit"
+              disabled={isValidating}
               className="px-3 py-1.5 text-xs font-semibold bg-gray-900 text-white rounded-md hover:bg-black transition-colors cursor-pointer"
             >
-              Aplicar
+              {isValidating ? 'Validando…' : 'Aplicar'}
             </button>
           </form>
         )}

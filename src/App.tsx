@@ -1,10 +1,99 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useEffect, Suspense, lazy } from 'react';
+import type { ReactNode } from 'react';
+import { useState } from 'react';
+import { Wifi, WifiOff, X } from 'lucide-react';
 import { useCartStore } from '@/store/cartStore';
 import { useFavoritesStore } from '@/store/favoritesStore';
 import { useAuthStore } from '@/store/authStore';
 import { useCatalogStore } from '@/store/catalogStore';
 import { getFirebaseAnalytics } from '@/lib/firebase/client';
+import type { UserRole } from '@/types';
+
+function ProtectedArea({
+  roles,
+  children,
+}: {
+  roles: UserRole[];
+  children: ReactNode;
+}) {
+  const { user, isAuthenticated, isLoading } = useAuthStore();
+  if (isLoading) return <PageSpinner />;
+  if (!isAuthenticated || !user) return <Navigate to="/login" replace />;
+  if (user.active !== true || !roles.includes(user.role)) {
+    return (
+      <Navigate
+        to={user.active && user.role === 'staff' ? '/tpv' : '/login'}
+        replace
+      />
+    );
+  }
+  return children;
+}
+
+function FirebaseConnectionStatus() {
+  const [online, setOnline] = useState(navigator.onLine);
+  const [showRestored, setShowRestored] = useState(false);
+  const [syncError, setSyncError] = useState('');
+
+  useEffect(() => {
+    let restoredTimer = 0;
+    const handleOnline = () => {
+      setOnline(true);
+      setShowRestored(true);
+      window.clearTimeout(restoredTimer);
+      restoredTimer = window.setTimeout(() => setShowRestored(false), 5000);
+    };
+    const handleOffline = () => {
+      setOnline(false);
+      setShowRestored(false);
+    };
+    const handleSyncError = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      setSyncError(detail || 'No se pudo guardar un cambio en Firebase.');
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('firebase-sync-error', handleSyncError);
+    return () => {
+      window.clearTimeout(restoredTimer);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('firebase-sync-error', handleSyncError);
+    };
+  }, []);
+
+  if (!syncError && online && !showRestored) return null;
+  return (
+    <div
+      role={syncError ? 'alert' : 'status'}
+      aria-live="polite"
+      className={`fixed inset-x-0 top-0 z-[100] flex items-center justify-center gap-2 px-4 py-2 text-center text-xs font-medium text-white ${
+        syncError ? 'bg-red-700' : online ? 'bg-emerald-700' : 'bg-amber-700'
+      }`}
+    >
+      {syncError ? <X className="h-4 w-4" /> : online ? <Wifi className="h-4 w-4" /> : <WifiOff className="h-4 w-4" />}
+      <span>
+        {syncError
+          ? `Error al guardar: ${syncError}`
+          : online
+            ? 'Conexión restablecida; Firebase está sincronizando los cambios pendientes.'
+            : 'Sin conexión. Los cambios compatibles se guardan localmente y se sincronizarán al reconectar.'}
+      </span>
+      {syncError && (
+        <button
+          type="button"
+          onClick={() => setSyncError('')}
+          className="ml-2 underline"
+          aria-label="Cerrar error de sincronización"
+        >
+          Cerrar
+        </button>
+      )}
+    </div>
+  );
+}
 
 // ── Lazy-loaded area roots ──────────────────────────────────
 const StoreLayout   = lazy(() => import('@/pages/store/StoreLayout'));
@@ -61,13 +150,28 @@ export default function App() {
 
   return (
     <BrowserRouter>
+      <FirebaseConnectionStatus />
       <Suspense fallback={<PageSpinner />}>
         <Routes>
           {/* ── TPV is the main entry point ── */}
-          <Route path="/" element={<TPVLayout />}>
+          <Route
+            path="/"
+            element={
+              <ProtectedArea roles={['admin', 'staff']}>
+                <TPVLayout />
+              </ProtectedArea>
+            }
+          >
             <Route index element={<TPVPage />} />
           </Route>
-          <Route path="/tpv" element={<TPVLayout />}>
+          <Route
+            path="/tpv"
+            element={
+              <ProtectedArea roles={['admin', 'staff']}>
+                <TPVLayout />
+              </ProtectedArea>
+            }
+          >
             <Route index element={<TPVPage />} />
           </Route>
 
@@ -86,7 +190,14 @@ export default function App() {
           <Route path="/login" element={<LoginPage />} />
 
           {/* ── ADMIN PANEL ── */}
-          <Route path="/admin" element={<AdminLayout />}>
+          <Route
+            path="/admin"
+            element={
+              <ProtectedArea roles={['admin']}>
+                <AdminLayout />
+              </ProtectedArea>
+            }
+          >
             <Route index element={<Navigate to="/admin/dashboard" replace />} />
             <Route path="dashboard"  element={<AdminDashboard />} />
             <Route path="products"   element={<AdminProducts />} />

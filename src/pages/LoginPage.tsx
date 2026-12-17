@@ -11,8 +11,9 @@ export default function LoginPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     await login(email, password);
-    if (!useAuthStore.getState().error) {
-      navigate('/admin');
+    const state = useAuthStore.getState();
+    if (!state.error) {
+      navigate(state.user?.role === 'staff' ? '/tpv' : '/admin');
     }
   };
 
@@ -20,7 +21,7 @@ export default function LoginPage() {
     <div className="min-h-screen flex items-center justify-center bg-beige">
       <div className="bg-white p-8 w-full max-w-sm shadow-sm">
         <h1 className="text-2xl font-bold mb-1 text-center">Tienda IA</h1>
-        <p className="text-sm text-gray-500 text-center mb-6">Panel de administración</p>
+        <p className="text-sm text-gray-500 text-center mb-6">Acceso seguro al TPV y administración</p>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-sm font-medium mb-1">Email</label>

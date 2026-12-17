@@ -1,20 +1,24 @@
 import {
-  get,
-  onValue,
-  push,
-  ref,
+  collection,
+  doc,
+  getDoc,
+  getDocFromCache,
+  getDocs,
+  onSnapshot,
+  query,
   runTransaction,
-  set,
-  update,
+  type DocumentSnapshot,
   type Unsubscribe,
-} from 'firebase/database';
+} from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
+import { v4 as uuidv4 } from 'uuid';
+import { auth, db, functions } from './client';
 import {
-  ensureFirebaseAuthenticated,
-  firebaseConfig,
-  realtimeDatabase,
-} from './client';
-import { COLLECTIONS, stripUndefined } from './firestore';
-import type { InventoryItem, Product, Sale } from '@/types';
+  COLLECTIONS,
+  fetchCollection,
+  persistDocument,
+} from './firestore';
+import type { InventoryItem, Order, Product, Sale } from '@/types';
 
 export class InsufficientStockError extends Error {
   constructor(message: string) {
@@ -36,425 +40,314 @@ export interface StockCheckItem {
 
 export type StockDeductionRecord =
   | { type: 'sale'; sale: Sale }
-  | { type: 'order'; orderId: string };
+  | { type: 'order'; order: Order };
 
-interface PreparedDeductionRecords {
-  updates: Record<string, unknown>;
-  verificationPath: string;
+export interface StockCommitResult {
+  items: InventoryItem[];
+  syncStatus: 'saved' | 'queued';
 }
 
-function requireDatabaseUrl(): void {
-  if (!firebaseConfig.databaseURL) {
-    throw new Error(
-      'Falta VITE_FIREBASE_DATABASE_URL. Crea Realtime Database en Firebase y configura su URL.'
-    );
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function toInventoryItems(value: unknown): InventoryItem[] {
-  if (!isRecord(value)) return [];
-
-  return Object.entries(value).flatMap(([variantId, rawItem]) => {
-    if (!isRecord(rawItem) || typeof rawItem.stock !== 'number') return [];
-    return [{ ...rawItem, variantId } as InventoryItem];
+export async function registerSaleReturn(
+  saleId: string,
+  items: Array<{ variantId: string; quantity: number }>
+): Promise<InventoryItem[]> {
+  const submitReturn = httpsCallable<
+    {
+      saleId: string;
+      idempotencyKey: string;
+      items: Array<{ variantId: string; quantity: number }>;
+    },
+    { ok: boolean; idempotencyKey: string }
+  >(functions, 'applyReturn');
+  const result = await submitReturn({
+    saleId,
+    idempotencyKey: uuidv4(),
+    items,
   });
+  if (!result.data.ok) throw new Error('Firebase no confirmó la devolución.');
+  const inventory = await fetchInventory();
+  return inventory.filter((item) =>
+    items.some((returned) => returned.variantId === item.variantId)
+  );
 }
 
 export function getInventorySyncErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (!firebaseConfig.databaseURL) {
-    return 'Configura VITE_FIREBASE_DATABASE_URL con la URL de Realtime Database en Firebase.';
+  if (/permission-denied|permission denied/i.test(message)) {
+    return 'Firebase ha denegado la operación. Comprueba el rol y las reglas de seguridad.';
   }
-  if (/permission_denied|permission denied/i.test(message)) {
-    return 'Firebase ha denegado el acceso al stock. Comprueba que el acceso anónimo esté habilitado en Authentication y que las reglas de Realtime Database permitan usuarios autenticados.';
+  if (/unavailable|network|offline/i.test(message)) {
+    return 'Sin conexión con Firebase. La operación queda pendiente de sincronización local.';
   }
-  if (/auth\/operation-not-allowed/i.test(message)) {
-    return 'El acceso anónimo está deshabilitado en Firebase Authentication. Habilítalo en la consola del proyecto para sincronizar el stock.';
-  }
-  return `No se pudo sincronizar el stock con Firebase: ${message}`;
+  return `No se pudo sincronizar el inventario con Firebase: ${message}`;
 }
 
-/**
- * Seeds missing product variants in Realtime Database without overwriting stock.
- */
+export async function fetchInventory(): Promise<InventoryItem[]> {
+  return fetchCollection<InventoryItem>(COLLECTIONS.inventory);
+}
+
 export async function seedMissingInventoryFromProducts(
   products: Product[]
 ): Promise<InventoryItem[]> {
-  requireDatabaseUrl();
-  await ensureFirebaseAuthenticated();
-  const now = new Date().toISOString();
-  const missing: InventoryItem[] = [];
-  for (const product of products) {
-    for (const variant of product.variants) {
-      missing.push({
+  if (products.length === 0) return fetchInventory();
+
+  const existing = await getDocs(collection(db, COLLECTIONS.inventory));
+  const missing = products.flatMap((product) =>
+    product.variants
+      .map((variant): InventoryItem => ({
         productId: product.id,
         variantId: variant.id,
         sku: variant.sku,
         stock: variant.stock,
         minStock: 5,
         location: 'Tienda Principal',
-        lastUpdated: now,
-      });
-    }
+        lastUpdated: new Date().toISOString(),
+      }))
+  );
+
+  const existingIds = new Set(existing.docs.map((snapshot) => snapshot.id));
+  const missingItems = missing.filter((item) => !existingIds.has(item.variantId));
+  await Promise.all(
+    missingItems.map((item) =>
+      runTransaction(db, async (transaction) => {
+        const reference = doc(db, COLLECTIONS.inventory, item.variantId);
+        const current = await transaction.get(reference);
+        if (!current.exists()) transaction.set(reference, item);
+      })
+    )
+  );
+
+  return fetchInventory();
+}
+
+export async function upsertInventoryItem(
+  item: InventoryItem
+): Promise<'saved' | 'queued'> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Inicia sesión antes de ajustar el inventario.');
+  if (!Number.isInteger(item.stock) || item.stock < 0) {
+    throw new Error('El stock debe ser un número entero igual o superior a cero.');
   }
 
-  if (missing.length === 0) return fetchInventory();
-
-  const result = await runTransaction(
-    ref(realtimeDatabase, COLLECTIONS.inventory),
-    (currentValue) => {
-      const current = isRecord(currentValue) ? { ...currentValue } : {};
-      for (const item of missing) {
-        if (!(item.variantId in current)) {
-          current[item.variantId] = item;
-        }
-      }
-      return current;
-    },
-    { applyLocally: false }
-  );
-  return toInventoryItems(result.snapshot.val());
-}
-
-export async function fetchInventory(): Promise<InventoryItem[]> {
-  requireDatabaseUrl();
-  await ensureFirebaseAuthenticated();
-  const snapshot = await get(ref(realtimeDatabase, COLLECTIONS.inventory));
-  return toInventoryItems(snapshot.val());
-}
-
-export async function upsertInventoryItem(item: InventoryItem): Promise<void> {
-  requireDatabaseUrl();
-  await ensureFirebaseAuthenticated();
-  await set(
-    ref(realtimeDatabase, `${COLLECTIONS.inventory}/${item.variantId}`),
-    stripUndefined(item)
-  );
+  const idempotencyKey = uuidv4();
+  const adjustment = {
+    id: idempotencyKey,
+    idempotencyKey,
+    userId: user.uid,
+    productId: item.productId,
+    variantId: item.variantId,
+    stock: item.stock,
+    note: 'Ajuste manual de inventario',
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+  };
+  const reference = doc(db, COLLECTIONS.inventoryAdjustments, idempotencyKey);
+  const writeStatus = await saveForSynchronization(reference, adjustment);
+  return writeStatus === 'queued' ? 'queued' : waitForAdjustment(reference);
 }
 
 export function subscribeInventory(
   onData: (items: InventoryItem[], meta: { fromCache: boolean }) => void,
   onError?: (error: Error) => void
 ): Unsubscribe {
-  if (!firebaseConfig.databaseURL) {
-    onError?.(new Error('Falta VITE_FIREBASE_DATABASE_URL.'));
-    return () => {};
-  }
-
-  let cancelled = false;
-  let unsubscribe: Unsubscribe | null = null;
-  void ensureFirebaseAuthenticated()
-    .then(() => {
-      if (cancelled) return;
-      unsubscribe = onValue(
-        ref(realtimeDatabase, COLLECTIONS.inventory),
-        (snapshot) => {
-          onData(toInventoryItems(snapshot.val()), { fromCache: false });
-        },
-        (error) => {
-          onError?.(error);
-        }
+  return onSnapshot(
+    query(collection(db, COLLECTIONS.inventory)),
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      onData(
+      snapshot.docs.map((document) =>
+        ({ ...document.data(), variantId: document.id }) as InventoryItem
+      ),
+        { fromCache: snapshot.metadata.fromCache }
       );
-    })
-    .catch((error: unknown) => {
-      if (cancelled) return;
-      const authError =
-        error instanceof Error ? error : new Error(String(error));
-      if (onError) {
-        onError(authError);
-      } else {
-        console.error('[Firebase Inventory] Could not authenticate subscription:', authError);
-      }
-    });
-
-  return () => {
-    cancelled = true;
-    unsubscribe?.();
-  };
+    },
+    (error) => onError?.(error)
+  );
 }
 
-/**
- * Atomically validates and decrements all requested variants in Realtime Database.
- */
 export async function commitStockDeductionTransaction(
   items: StockCheckItem[],
   timestamp: string,
   record: StockDeductionRecord
-): Promise<InventoryItem[]> {
-  requireDatabaseUrl();
-  await ensureFirebaseAuthenticated();
-
+): Promise<StockCommitResult> {
   if (items.length === 0) {
-    throw new Error('No hay productos para descontar del inventario.');
+    throw new Error('No hay productos para registrar en la operación.');
   }
 
   const mergedItems = new Map<string, StockCheckItem>();
   for (const item of items) {
-    if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+    if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
       throw new Error(`Cantidad inválida para ${item.name}.`);
     }
+    const current = mergedItems.get(item.variantId);
+    if (current) current.quantity += item.quantity;
+    else mergedItems.set(item.variantId, { ...item });
+  }
 
-    const existing = mergedItems.get(item.variantId);
-    if (existing) {
-      existing.quantity += item.quantity;
-    } else {
-      mergedItems.set(item.variantId, { ...item });
+  const updatedItems = [...mergedItems.values()].map((item): InventoryItem => ({
+    productId: item.productId,
+    variantId: item.variantId,
+    sku: item.sku,
+    stock: item.fallbackStock - item.quantity,
+    minStock: 5,
+    location: 'Tienda Principal',
+    lastUpdated: timestamp,
+  }));
+  for (const item of updatedItems) {
+    const requested = mergedItems.get(item.variantId)?.quantity ?? 0;
+    if (!Number.isInteger(item.stock) || item.stock < 0 || requested <= 0) {
+      throw new InsufficientStockError(
+        `Stock insuficiente para ${mergedItems.get(item.variantId)?.name ?? item.variantId}.`
+      );
     }
   }
 
-  if (record.type === 'sale') {
-    const existingSale = await get(
-      ref(realtimeDatabase, `${COLLECTIONS.sales}/${record.sale.id}`)
-    );
-    if (existingSale.exists()) {
-      return fetchInventory();
-    }
-    validateSaleItems(record.sale, mergedItems);
-  }
-  const preparedRecords = prepareDeductionRecords(
-    Array.from(mergedItems.values()),
-    timestamp,
-    record
-  );
+  const user = auth.currentUser;
+  if (!user) throw new Error('Inicia sesión para registrar ventas y movimientos.');
+  const collectionName = record.type === 'sale' ? COLLECTIONS.sales : COLLECTIONS.orders;
+  const operationId = record.type === 'sale' ? record.sale.id : record.order.id;
+  const operationRef = doc(db, collectionName, operationId);
 
-  let stockError: InsufficientStockError | null = null;
-  const result = await runTransaction(
-    ref(realtimeDatabase, COLLECTIONS.inventory),
-    (currentValue) => {
-      stockError = null;
-      const current = isRecord(currentValue) ? { ...currentValue } : {};
-
-      for (const item of mergedItems.values()) {
-        const rawExisting = current[item.variantId];
-        const existing = isRecord(rawExisting) ? rawExisting : undefined;
-        const storedStock = existing?.stock;
-        const currentStock =
-          typeof storedStock === 'number' && Number.isFinite(storedStock)
-            ? storedStock
-            : item.fallbackStock;
-
-        if (currentStock < item.quantity) {
-          stockError = new InsufficientStockError(
-            `Stock insuficiente para ${item.name} (${item.size}/${item.color}). Disponible: ${currentStock}`
-          );
-          return;
-        }
-
-        const updatedItem: InventoryItem = {
-          productId: item.productId,
-          variantId: item.variantId,
-          sku:
-            typeof existing?.sku === 'string' ? existing.sku : item.sku,
-          stock: currentStock - item.quantity,
-          minStock:
-            typeof existing?.minStock === 'number' ? existing.minStock : 5,
-          location:
-            typeof existing?.location === 'string'
-              ? existing.location
-              : 'Tienda Principal',
-          lastUpdated: timestamp,
-        };
-        current[item.variantId] = updatedItem;
-      }
-
-      return current;
-    },
-    { applyLocally: false }
-  );
-
-  if (!result.committed) {
-    if (stockError) throw stockError;
-    throw new Error('Firebase no pudo confirmar la actualización del stock.');
-  }
-
-  const updatedInventory = Array.from(mergedItems.keys()).flatMap((variantId) => {
-    const rawItem = result.snapshot.child(variantId).val();
-    return isRecord(rawItem)
-      ? [{ ...rawItem, variantId } as InventoryItem]
-      : [];
-  });
-
-  await persistDeductionRecords(preparedRecords, Array.from(mergedItems.values()));
-  return updatedInventory;
-}
-
-function validateSaleItems(
-  sale: Sale,
-  stockItems: Map<string, StockCheckItem>
-): void {
-  const soldQuantities = new Map<string, number>();
-  for (const item of sale.items) {
-    if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
-      throw new Error('La venta contiene una cantidad inválida.');
-    }
-    soldQuantities.set(
-      item.variantId,
-      (soldQuantities.get(item.variantId) ?? 0) + item.quantity
-    );
-  }
-
-  if (
-    soldQuantities.size !== stockItems.size ||
-    Array.from(stockItems).some(
-      ([variantId, item]) => soldQuantities.get(variantId) !== item.quantity
-    )
-  ) {
-    throw new Error('Las líneas de la venta no coinciden con el descuento de stock.');
-  }
-}
-
-function prepareDeductionRecords(
-  items: StockCheckItem[],
-  timestamp: string,
-  record: StockDeductionRecord
-): PreparedDeductionRecords {
-  const updates: Record<string, unknown> = {};
-  let verificationPath = '';
-
-  if (record.type === 'sale') {
-    const saleItems: Record<string, unknown> = {};
-    for (const item of record.sale.items) {
-      const itemId = push(
-        ref(
-          realtimeDatabase,
-          `${COLLECTIONS.sales}/${record.sale.id}/items`
-        )
-      ).key;
-      if (!itemId) {
-        throw new Error('Firebase no pudo generar el identificador de una línea de venta.');
-      }
-
-      const stockItem = items.find((candidate) => candidate.variantId === item.variantId);
-      if (!stockItem) {
-        throw new Error(`No se encontró el SKU de la variante ${item.variantId}.`);
-      }
-      saleItems[itemId] = {
-        productId: item.productId,
-        productName: item.name,
-        sku: stockItem.sku,
-        variantId: item.variantId,
-        quantity: item.quantity,
-        unitPrice: item.price,
-        subtotal: Number((item.price * item.quantity).toFixed(2)),
-        size: item.size,
-        color: item.color,
-      };
-    }
-
-    updates[`${COLLECTIONS.sales}/${record.sale.id}`] = stripUndefined({
-      date: record.sale.createdAt,
-      total: record.sale.total,
-      paymentMethod: record.sale.paymentMethod,
-      status: 'completed',
-      subtotal: record.sale.subtotal,
-      tax: record.sale.tax,
-      discount: record.sale.discount,
-      staffId: record.sale.staffId,
-      ticketId: record.sale.ticketId,
-      items: saleItems,
-    });
-    verificationPath = `${COLLECTIONS.sales}/${record.sale.id}`;
-  }
-
-  for (const item of items) {
-    const movementId = push(
-      ref(realtimeDatabase, COLLECTIONS.inventoryMovements)
-    ).key;
-    if (!movementId) {
-      throw new Error('Firebase no pudo generar el identificador de un movimiento de stock.');
-    }
-
-    updates[`${COLLECTIONS.inventoryMovements}/${movementId}`] = {
-      productId: item.productId,
-      variantId: item.variantId,
-      sku: item.sku,
-      ...(record.type === 'sale'
-        ? { saleId: record.sale.id, note: 'Venta TPV' }
-        : { orderId: record.orderId, note: 'Pedido web' }),
-      type: 'out',
-      quantity: item.quantity,
-      date: timestamp,
-    };
-    if (!verificationPath) {
-      verificationPath = `${COLLECTIONS.inventoryMovements}/${movementId}`;
-    }
-  }
-
-  if (!verificationPath) {
-    throw new Error('No se pudo preparar el registro de los movimientos de stock.');
-  }
-  return { updates, verificationPath };
-}
-
-async function persistDeductionRecords(
-  prepared: PreparedDeductionRecords,
-  items: StockCheckItem[]
-): Promise<void> {
-  const { updates, verificationPath } = prepared;
+  let existing: DocumentSnapshot | null = null;
   try {
-    await update(ref(realtimeDatabase), updates);
-  } catch (writeError) {
-    let recordsExist: boolean;
-    try {
-      recordsExist = (await get(ref(realtimeDatabase, verificationPath))).exists();
-    } catch (verificationError) {
-      throw new Error(
-        `El stock se descontó, pero no se pudo verificar si el registro se guardó. ` +
-          `Comprueba Firebase antes de reintentar. Error de escritura: ${errorMessage(writeError)}. ` +
-          `Error de verificación: ${errorMessage(verificationError)}`
-      );
-    }
-
-    if (recordsExist) return;
-
-    try {
-      await restoreStockDeduction(items);
-    } catch (restoreError) {
-      throw new Error(
-        `No se guardó el ticket ni los movimientos y tampoco se pudo restaurar el stock. ` +
-          `Revisa Firebase antes de continuar. Error de escritura: ${errorMessage(writeError)}. ` +
-          `Error de restauración: ${errorMessage(restoreError)}`
-      );
-    }
-
-    throw new Error(
-      `No se guardó el ticket ni los movimientos; el stock se restauró. ` +
-        errorMessage(writeError)
-    );
+    existing = navigator.onLine
+      ? await getDoc(operationRef)
+      : await getDocFromCache(operationRef);
+  } catch {
+    existing = null;
   }
-}
 
-async function restoreStockDeduction(items: StockCheckItem[]): Promise<void> {
-  const result = await runTransaction(
-    ref(realtimeDatabase, COLLECTIONS.inventory),
-    (currentValue) => {
-      if (!isRecord(currentValue)) return;
-      const current = { ...currentValue };
-      for (const item of items) {
-        const existing = current[item.variantId];
-        if (!isRecord(existing) || typeof existing.stock !== 'number') {
-          return;
-        }
-        current[item.variantId] = {
-          ...existing,
-          stock: existing.stock + item.quantity,
-          lastUpdated: new Date().toISOString(),
+  if (existing?.exists()) {
+    const status = existing.data().status;
+    if (status === 'rejected' || status === 'cancelled') {
+      throw new Error(
+        existing.data().errorMessage ??
+          existing.data().processingError ??
+          'La operación anterior fue rechazada por Firebase.'
+      );
+    }
+    return {
+      items: updatedItems,
+      syncStatus:
+        status === 'completed' || status === 'confirmed'
+          ? 'saved'
+          : await waitForProcessing(operationRef, record.type),
+    };
+  }
+
+  const pendingRecord =
+    record.type === 'sale'
+      ? { ...record.sale, status: 'pending', createdAt: timestamp, updatedAt: timestamp }
+      : {
+          ...record.order,
+          status: 'pending',
+          customerId: record.order.customerId ?? user.uid,
+          createdAt: timestamp,
+          updatedAt: timestamp,
         };
-      }
-      return current;
-    },
-    { applyLocally: false }
-  );
 
-  if (!result.committed) {
-    throw new Error('Firebase no confirmó la restauración del stock.');
-  }
+  const writeStatus = await saveForSynchronization(operationRef, pendingRecord);
+  const syncStatus =
+    writeStatus === 'queued'
+      ? 'queued'
+      : await waitForProcessing(operationRef, record.type);
+  return { items: updatedItems, syncStatus };
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+async function saveForSynchronization(
+  reference: ReturnType<typeof doc>,
+  data: Record<string, unknown>
+): Promise<'saved' | 'queued'> {
+  return persistDocument(reference, data);
+}
+
+function waitForProcessing(
+  reference: ReturnType<typeof doc>,
+  type: StockDeductionRecord['type']
+): Promise<'saved' | 'queued'> {
+  const completedStatus = type === 'sale' ? 'completed' : 'confirmed';
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let unsubscribe: Unsubscribe = () => {};
+    let timeout: number | undefined;
+
+    const cleanup = () => {
+      unsubscribe();
+      if (timeout !== undefined) window.clearTimeout(timeout);
+    };
+    const finish = (status: 'saved' | 'queued') => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(status);
+    };
+
+    unsubscribe = onSnapshot(
+      reference,
+      (snapshot) => {
+        const status = snapshot.data()?.status;
+        if (status === completedStatus) finish('saved');
+        if (status === 'rejected' || status === 'cancelled') {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(
+            new Error(
+              snapshot.data()?.errorMessage ??
+                snapshot.data()?.processingError ??
+                'Firebase rechazó la operación.'
+            )
+          );
+        }
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      }
+    );
+    timeout = window.setTimeout(() => finish('queued'), 8000);
+  });
+}
+
+function waitForAdjustment(
+  reference: ReturnType<typeof doc>
+): Promise<'saved' | 'queued'> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let unsubscribe: Unsubscribe = () => {};
+    let timeout: number | undefined;
+    const cleanup = () => {
+      unsubscribe();
+      if (timeout !== undefined) window.clearTimeout(timeout);
+    };
+    const finish = (status: 'saved' | 'queued') => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(status);
+    };
+
+    unsubscribe = onSnapshot(
+      reference,
+      (snapshot) => {
+        const status = snapshot.data()?.status;
+        if (status === 'completed') finish('saved');
+        if (status === 'rejected') {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(snapshot.data()?.errorMessage ?? 'Firebase rechazó el ajuste.'));
+        }
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      }
+    );
+    timeout = window.setTimeout(() => finish('queued'), 8000);
+  });
 }

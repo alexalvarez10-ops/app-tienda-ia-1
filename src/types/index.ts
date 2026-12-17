@@ -22,6 +22,7 @@ export interface Product {
   price: number;          // PVP (IVA included)
   priceWithoutTax: number;
   categoryId: string;
+  barcode?: string;
   subcategory?: string;
   images: string[];       // Unsplash URLs
   variants: ProductVariant[];
@@ -35,6 +36,7 @@ export interface Product {
   careInstructions?: string;
   createdAt: string;
   updatedAt: string;
+  archivedAt?: string;
 }
 
 export interface Category {
@@ -45,6 +47,7 @@ export interface Category {
   imageUrl?: string;
   parentId?: string;
   order: number;
+  archivedAt?: string;
 }
 
 export interface CartItem {
@@ -79,6 +82,10 @@ export interface OrderItem {
 export interface Order {
   id: string;
   customerId?: string;
+  customerEmail?: string;
+  discountCode?: string;
+  discount?: number;
+  shippingCost?: number;
   items: OrderItem[];
   subtotal: number;
   tax: number;            // 21% IVA
@@ -123,6 +130,11 @@ export interface Sale {
   staffId: string;
   createdAt: string;
   ticketId?: string;
+  discountCode?: string;
+  updatedAt?: string;
+  processedAt?: string;
+  status?: 'pending' | 'completed' | 'rejected';
+  errorMessage?: string;
 }
 
 export interface Ticket {
@@ -156,6 +168,8 @@ export interface User {
   role: UserRole;
   avatarUrl?: string;
   createdAt: string;
+  active?: boolean;
+  permissions?: string[];
 }
 
 export interface StoreConfig {

@@ -16,13 +16,14 @@ import {
 import { trackEvent } from '@/lib/firebase/client';
 import {
   COLLECTIONS,
+  fetchActivePromotion,
   fetchDocument,
 } from '@/lib/firebase/firestore';
 import {
   InsufficientStockError,
   commitStockDeductionTransaction,
+  fetchInventory,
   getInventorySyncErrorMessage,
-  seedMissingInventoryFromProducts,
   subscribeInventory,
   type StockCheckItem,
 } from '@/lib/firebase/inventory';
@@ -50,20 +51,6 @@ export interface TpvSaleItem {
   quantity: number;
   maxStock: number;
 }
-
-interface DiscountRule {
-  type: 'percent' | 'fixed';
-  value: number;
-  label: string;
-}
-
-const DEMO_DISCOUNT_CODES: Record<string, DiscountRule> = {
-  PROMO10: { type: 'percent', value: 10, label: '10% dto.' },
-  WELCOME10: { type: 'percent', value: 10, label: '10% dto.' },
-  ESTUDIANTE: { type: 'percent', value: 15, label: '15% dto.' },
-  VIP20: { type: 'percent', value: 20, label: '20% dto.' },
-  DESCUENTO5: { type: 'fixed', value: 5, label: '5,00 € dto.' },
-};
 
 interface TPVStore {
   saleItems: TpvSaleItem[];
@@ -104,9 +91,12 @@ interface TPVStore {
   clearSale: () => void;
   setPaymentMethod: (method: PaymentMethod) => void;
   setCashGiven: (amount: number) => void;
-  applyDiscountCode: (code: string) => boolean;
+  applyDiscountCode: (code: string) => Promise<boolean>;
   clearDiscount: () => void;
-  completeSale: (staffId: string, staffName: string) => Promise<{ sale: Sale; ticket: Ticket }>;
+  completeSale: (
+    staffId: string,
+    staffName: string
+  ) => Promise<{ sale: Sale; ticket: Ticket; syncStatus: 'saved' | 'queued' }>;
   resetLastSale: () => void;
 }
 
@@ -145,10 +135,10 @@ function recompute(
 }
 
 const DEFAULT_STORE_CONFIG: StoreConfig = {
-  storeName: 'FASHION STORE',
-  storeAddress: 'Calle Gran Vía, 42 — 28013 Madrid',
-  storePhone: '+34 910 000 000',
-  storeEmail: 'tpv@fashionstore.demo',
+  storeName: '',
+  storeAddress: '',
+  storePhone: '',
+  storeEmail: '',
   currency: 'EUR',
   taxRate: TAX_RATE,
   primaryColor: '#000000',
@@ -193,14 +183,6 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         inventoryLoaded: true,
       }));
 
-      // Seed missing variants; the live subscription is the source of remote stock.
-      try {
-        await seedMissingInventoryFromProducts(useCatalogStore.getState().products);
-      } catch (fbErr) {
-        const msg = getInventorySyncErrorMessage(fbErr);
-        console.warn('[TPVStore] Firebase inventory sync skipped:', fbErr);
-        set({ inventorySynced: false, syncStatusMessage: msg });
-      }
     } catch (err) {
       console.error('[TPVStore] Error loading inventory from IndexedDB:', err);
       set({ inventoryLoaded: true });
@@ -412,38 +394,45 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
     set({ cashGiven: safeAmount, ...computed });
   },
 
-  applyDiscountCode: (rawCode) => {
+  applyDiscountCode: async (rawCode) => {
     const normalized = rawCode.trim().toUpperCase();
     if (!normalized) {
       get().clearDiscount();
       return false;
     }
 
-    const rule = DEMO_DISCOUNT_CODES[normalized];
-    if (!rule) {
-      set({ discountError: 'Código no válido (prueba PROMO10, VIP20 o DESCUENTO5)' });
+    try {
+      const rule = await fetchActivePromotion(normalized, get().grossTotal);
+      const discountPercent =
+        rule.type === 'percentage' ? Math.min(rule.amount, 100) : 0;
+      const discountFixed = rule.type === 'fixed' ? rule.amount : 0;
+
+      const computed = recompute(
+        get().saleItems,
+        discountPercent,
+        discountFixed,
+        get().cashGiven
+      );
+
+      set({
+        discountCode: normalized,
+        discountLabel:
+          rule.type === 'percentage'
+            ? `${discountPercent}% dto.`
+            : `${discountFixed.toFixed(2)} € dto.`,
+        discountPercent,
+        discountFixed,
+        discountError: null,
+        ...computed,
+      });
+      return true;
+    } catch (error) {
+      set({
+        discountError:
+          error instanceof Error ? error.message : 'No se pudo validar el descuento.',
+      });
       return false;
     }
-
-    const discountPercent = rule.type === 'percent' ? rule.value : 0;
-    const discountFixed = rule.type === 'fixed' ? rule.value : 0;
-
-    const computed = recompute(
-      get().saleItems,
-      discountPercent,
-      discountFixed,
-      get().cashGiven
-    );
-
-    set({
-      discountCode: normalized,
-      discountLabel: rule.label,
-      discountPercent,
-      discountFixed,
-      discountError: null,
-      ...computed,
-    });
-    return true;
   },
 
   clearDiscount: () => {
@@ -513,6 +502,7 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         subtotal,
         tax: iva,
         discount: discountAmount,
+        discountCode: get().discountCode || undefined,
         total,
         paymentMethod,
         cashGiven: paymentMethod === 'cash' ? cashGiven : undefined,
@@ -557,14 +547,17 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
 
       // 3. Commit shared stock, the sale record, and inventory movements.
       const nextInventoryMap = { ...inventoryMap };
-      let updatedInventoryItems: InventoryItem[] | null = null;
+      let updatedInventoryItems: InventoryItem[] = [];
+      let syncStatus: 'saved' | 'queued';
 
       try {
-        updatedInventoryItems = await commitStockDeductionTransaction(
+        const commit = await commitStockDeductionTransaction(
           stockCheckItems,
           nowIso,
           { type: 'sale', sale }
         );
+        updatedInventoryItems = commit.items;
+        syncStatus = commit.syncStatus;
       } catch (txErr) {
         if (txErr instanceof InsufficientStockError) {
           throw txErr;
@@ -573,7 +566,19 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         throw new Error(getInventorySyncErrorMessage(txErr));
       }
 
-      // Firebase is authoritative once the remote transaction has committed.
+      sale.status = syncStatus === 'saved' ? 'completed' : 'pending';
+      sale.updatedAt = nowIso;
+      if (syncStatus === 'saved') {
+        try {
+          const remoteItems = await fetchInventory();
+          updatedInventoryItems = remoteItems.filter((item) =>
+            updatedInventoryItems.some((updated) => updated.variantId === item.variantId)
+          );
+        } catch (error) {
+          console.warn('[TPVStore] Could not refresh committed stock:', error);
+        }
+      }
+
       const localPersistenceErrors: unknown[] = [];
       try {
         await salesDB.put(sale);
@@ -639,7 +644,7 @@ export const useTPVStore = create<TPVStore>((set, get) => ({
         isProcessing: false,
       });
 
-      return { sale, ticket };
+      return { sale, ticket, syncStatus };
     } catch (error) {
       set({ isProcessing: false });
       throw error;

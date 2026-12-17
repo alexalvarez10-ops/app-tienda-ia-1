@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Tag, Truck, Check, X } from 'lucide-react';
+import { fetchActivePromotion } from '@/lib/firebase/firestore';
 
 export const FREE_SHIPPING_THRESHOLD = 50;
 export const SHIPPING_COST = 4.99;
@@ -9,12 +10,6 @@ export interface DiscountResult {
   code: string;
   percentage: number;
 }
-
-const DEMO_DISCOUNT_CODES: Record<string, number> = {
-  FASHION10: 10,
-  DEMO20: 20,
-  BIENVENIDO: 15,
-};
 
 interface OrderSummaryProps {
   subtotal: number;
@@ -41,6 +36,7 @@ export function OrderSummary({
 }: OrderSummaryProps) {
   const [codeInput, setCodeInput] = useState(discountCode);
   const [codeError, setCodeError] = useState('');
+  const [isValidating, setIsValidating] = useState(false);
 
   const discountAmount = parseFloat(((subtotal * discountPercentage) / 100).toFixed(2));
   const discountedSubtotal = Math.max(0, parseFloat((subtotal - discountAmount).toFixed(2)));
@@ -49,20 +45,30 @@ export function OrderSummary({
   const total = parseFloat((discountedSubtotal + shipping).toFixed(2));
   const includedIva = parseFloat((total - total / 1.21).toFixed(2));
 
-  const handleApplyCode = (e: React.FormEvent) => {
+  const handleApplyCode = async (e: React.FormEvent) => {
     e.preventDefault();
     const normalized = codeInput.trim().toUpperCase();
     if (!normalized) {
       setCodeError('Introduce un código de descuento');
       return;
     }
-    const pct = DEMO_DISCOUNT_CODES[normalized];
-    if (!pct) {
-      setCodeError('Código no válido. Prueba FASHION10, BIENVENIDO o DEMO20');
-      return;
+    setIsValidating(true);
+    try {
+      const promotion = await fetchActivePromotion(normalized, subtotal);
+      const discountValue =
+        promotion.type === 'percentage'
+          ? (subtotal * Math.min(promotion.amount, 100)) / 100
+          : Math.min(subtotal, promotion.amount);
+      const pct = subtotal > 0 ? (discountValue / subtotal) * 100 : 0;
+      setCodeError('');
+      onApplyDiscount?.({ code: normalized, percentage: pct });
+    } catch (error) {
+      setCodeError(
+        error instanceof Error ? error.message : 'No se pudo validar la promoción.'
+      );
+    } finally {
+      setIsValidating(false);
     }
-    setCodeError('');
-    onApplyDiscount?.({ code: normalized, percentage: pct });
   };
 
   const handleRemoveDiscount = () => {
@@ -161,9 +167,10 @@ export function OrderSummary({
             </div>
             <button
               type="submit"
+              disabled={isValidating}
               className="px-4 py-2 border border-black bg-white text-black text-xs font-medium uppercase tracking-wider hover:bg-black hover:text-white transition-colors"
             >
-              Aplicar
+              {isValidating ? 'Validando…' : 'Aplicar'}
             </button>
           </div>
           {codeError && <p className="mt-1.5 text-xs text-red-600">{codeError}</p>}

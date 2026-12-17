@@ -1,60 +1,48 @@
 import { create } from 'zustand';
-import {
-  products as initialProducts,
-  categories as initialCategories,
-} from '@/data/mockData';
+import { v4 as uuidv4 } from 'uuid';
 import { inventoryDB } from '@/lib/db/indexedDB';
 import {
   COLLECTIONS,
-  ensureCollectionSeeded,
   removeDocument,
   subscribeCollection,
   upsertDocument,
 } from '@/lib/firebase/firestore';
 import {
   seedMissingInventoryFromProducts,
-  subscribeInventory,
 } from '@/lib/firebase/inventory';
 import { subscribeCrossTabSync } from '@/lib/sync/broadcastSync';
 import type { Category, InventoryItem, Product } from '@/types';
 
 const LS_PRODUCTS = 'fs_admin_products';
 const LS_CATEGORIES = 'fs_admin_categories';
-
-const BROKEN_BLAZER_IMAGE =
-  'https://images.unsplash.com/photo-1594938298603-c8148c4b3f2d?w=800';
-const BLAZER_IMAGES = [
-  'https://images.unsplash.com/photo-1592878904946-b3cd8ae243d0?w=800',
-  'https://images.unsplash.com/photo-1551232864-3f0890e580d9?w=800',
-];
-
-function sanitizeProducts(list: Product[]): Product[] {
-  return list.map((product) =>
-    product.id === 'prod-001' && product.images.includes(BROKEN_BLAZER_IMAGE)
-      ? { ...product, images: BLAZER_IMAGES }
-      : product
-  );
-}
+const DEMO_PRODUCT_IDS = new Set(
+  Array.from({ length: 22 }, (_, index) => `prod-${String(index + 1).padStart(3, '0')}`)
+);
+const DEMO_CATEGORY_IDS = new Set(['cat-1', 'cat-2', 'cat-3', 'cat-4', 'cat-5']);
 
 function readLocalProducts(): Product[] {
   try {
     const saved = localStorage.getItem(LS_PRODUCTS);
-    if (!saved) return initialProducts;
+    if (!saved) return [];
     const parsed = JSON.parse(saved) as Product[];
-    return parsed.length > 0 ? sanitizeProducts(parsed) : initialProducts;
+    return Array.isArray(parsed)
+      ? parsed.filter((product) => !DEMO_PRODUCT_IDS.has(product.id))
+      : [];
   } catch {
-    return initialProducts;
+    return [];
   }
 }
 
 function readLocalCategories(): Category[] {
   try {
     const saved = localStorage.getItem(LS_CATEGORIES);
-    if (!saved) return initialCategories;
+    if (!saved) return [];
     const parsed = JSON.parse(saved) as Category[];
-    return parsed.length > 0 ? parsed : initialCategories;
+    return Array.isArray(parsed)
+      ? parsed.filter((category) => !DEMO_CATEGORY_IDS.has(category.id))
+      : [];
   } catch {
-    return initialCategories;
+    return [];
   }
 }
 
@@ -85,10 +73,10 @@ interface CatalogStore {
   startSync: () => () => void;
   setProducts: (next: Product[]) => void;
   setCategories: (next: Category[]) => void;
-  addProduct: (product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>) => Product;
-  updateProduct: (id: string, updates: Partial<Product>) => void;
-  deleteProduct: (id: string) => void;
-  addCategory: (cat: Omit<Category, 'id' | 'order'>) => Category;
+  addProduct: (product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Product>;
+  updateProduct: (id: string, updates: Partial<Product>) => Promise<void>;
+  deleteProduct: (id: string) => Promise<void>;
+  addCategory: (cat: Omit<Category, 'id' | 'order'>) => Promise<Category>;
   updateCategory: (id: string, updates: Partial<Category>) => void;
   deleteCategory: (id: string) => void;
 }
@@ -109,7 +97,6 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
     if (!stopSubscriptions) {
       let unsubProducts: (() => void) | null = null;
       let unsubCategories: (() => void) | null = null;
-      let unsubInventory: (() => void) | null = null;
       let unsubCrossTab: (() => void) | null = null;
       let cancelled = false;
 
@@ -140,36 +127,23 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
           // ignore IndexedDB read errors
         }
 
-        try {
-          await Promise.all([
-            ensureCollectionSeeded(COLLECTIONS.products, get().products, (p) => p.id),
-            ensureCollectionSeeded(COLLECTIONS.categories, get().categories, (c) => c.id),
-          ]);
-        } catch (err) {
-          console.warn('[Firebase Catalog] Product/category seed skipped or failed:', err);
-        }
-
-        try {
-          await seedMissingInventoryFromProducts(get().products);
-        } catch (err) {
-          console.warn('[Firebase Inventory] Initial stock seed failed:', err);
-        }
-
         if (cancelled) return;
 
         unsubProducts = subscribeCollection<Product>(
           COLLECTIONS.products,
           (remoteProducts) => {
-            if (remoteProducts.length > 0) {
-              const sanitized = sanitizeProducts(remoteProducts).sort((a, b) =>
-                b.createdAt.localeCompare(a.createdAt)
-              );
-              writeLocalProducts(sanitized);
-              set({ products: sanitized, isSynced: true, syncError: null });
-              void seedMissingInventoryFromProducts(sanitized).catch((err) =>
-                console.warn('[Firebase Inventory] Product stock seed failed:', err)
-              );
+            if (remoteProducts.length === 0 && get().products.length > 0) {
+              set({
+                isSynced: false,
+                syncError: 'Hay datos locales pendientes de migración a Firebase.',
+              });
+              return;
             }
+            const sorted = remoteProducts
+              .filter((product) => !product.archivedAt && !DEMO_PRODUCT_IDS.has(product.id))
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            writeLocalProducts(sorted);
+            set({ products: sorted, isSynced: true, syncError: null });
           },
           (err) => {
             console.warn('[Firebase Catalog] Products subscription error:', err);
@@ -180,11 +154,18 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
         unsubCategories = subscribeCollection<Category>(
           COLLECTIONS.categories,
           (remoteCategories) => {
-            if (remoteCategories.length > 0) {
-              const sorted = [...remoteCategories].sort((a, b) => a.order - b.order);
-              writeLocalCategories(sorted);
-              set({ categories: sorted, isSynced: true, syncError: null });
+            if (remoteCategories.length === 0 && get().categories.length > 0) {
+              set({
+                isSynced: false,
+                syncError: 'Hay categorías locales pendientes de migración a Firebase.',
+              });
+              return;
             }
+            const sorted = remoteCategories
+              .filter((category) => !category.archivedAt && !DEMO_CATEGORY_IDS.has(category.id))
+              .sort((a, b) => a.order - b.order);
+            writeLocalCategories(sorted);
+            set({ categories: sorted, isSynced: true, syncError: null });
           },
           (err) => {
             console.warn('[Firebase Catalog] Categories subscription error:', err);
@@ -192,26 +173,6 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
           }
         );
 
-        unsubInventory = subscribeInventory(
-          (remoteItems, meta) => {
-            if (remoteItems.length === 0) {
-              if (!meta.fromCache) {
-                set({ inventorySynced: true, syncError: null });
-              }
-              return;
-            }
-            const nextMap: Record<string, InventoryItem> = { ...get().inventoryMap };
-            for (const item of remoteItems) {
-              nextMap[item.variantId] = item;
-              void inventoryDB.put(item).catch(() => {});
-            }
-            set({ inventoryMap: nextMap, inventorySynced: !meta.fromCache, syncError: null });
-          },
-          (err) => {
-            console.warn('[Firebase Catalog] Inventory subscription error:', err);
-            set({ inventorySynced: false, syncError: err.message });
-          }
-        );
       };
 
       void init();
@@ -221,7 +182,6 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
         unsubCrossTab?.();
         unsubProducts?.();
         unsubCategories?.();
-        unsubInventory?.();
         stopSubscriptions = null;
       };
     }
@@ -277,20 +237,18 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
     }
   },
 
-  addProduct: (product) => {
+  addProduct: async (product) => {
     const now = new Date().toISOString();
     const newProduct: Product = {
       ...product,
-      id: `prod-${Date.now()}`,
+      id: uuidv4(),
       createdAt: now,
       updatedAt: now,
     };
+    await upsertDocument(COLLECTIONS.products, newProduct.id, newProduct);
     const next = [newProduct, ...get().products];
     set({ products: next });
     writeLocalProducts(next);
-    void upsertDocument(COLLECTIONS.products, newProduct.id, newProduct).catch((err) =>
-      console.warn('[Firebase Catalog] Failed to save new product:', err)
-    );
     for (const variant of newProduct.variants) {
       const invItem: InventoryItem = {
         productId: newProduct.id,
@@ -311,7 +269,7 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
     return newProduct;
   },
 
-  updateProduct: (id, updates) => {
+  updateProduct: async (id, updates) => {
     const now = new Date().toISOString();
     let updatedProduct: Product | undefined;
     const next = get().products.map((p) => {
@@ -319,39 +277,36 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
       updatedProduct = { ...p, ...updates, updatedAt: now };
       return updatedProduct;
     });
+    if (!updatedProduct) throw new Error('No se encontró el producto que quieres editar.');
+    await upsertDocument(COLLECTIONS.products, id, updatedProduct);
     set({ products: next });
     writeLocalProducts(next);
-    if (updatedProduct) {
-      void upsertDocument(COLLECTIONS.products, id, updatedProduct).catch((err) =>
-        console.warn('[Firebase Catalog] Failed to update product:', err)
-      );
-      void seedMissingInventoryFromProducts([updatedProduct]).catch((err) =>
-        console.warn('[Firebase Inventory] Failed to seed updated product:', err)
-      );
-    }
+    void seedMissingInventoryFromProducts([updatedProduct]).catch((err) =>
+      console.warn('[Firebase Inventory] Failed to seed updated product:', err)
+    );
   },
 
-  deleteProduct: (id) => {
+  deleteProduct: async (id) => {
+    const archivedAt = new Date().toISOString();
+    await upsertDocument(COLLECTIONS.products, id, {
+      archivedAt,
+      updatedAt: archivedAt,
+    });
     const next = get().products.filter((p) => p.id !== id);
     set({ products: next });
     writeLocalProducts(next);
-    void removeDocument(COLLECTIONS.products, id).catch((err) =>
-      console.warn('[Firebase Catalog] Failed to delete product:', err)
-    );
   },
 
-  addCategory: (cat) => {
+  addCategory: async (cat) => {
     const newCat: Category = {
       ...cat,
-      id: `cat-${Date.now()}`,
+      id: uuidv4(),
       order: get().categories.length + 1,
     };
+    await upsertDocument(COLLECTIONS.categories, newCat.id, newCat);
     const next = [...get().categories, newCat];
     set({ categories: next });
     writeLocalCategories(next);
-    void upsertDocument(COLLECTIONS.categories, newCat.id, newCat).catch((err) =>
-      console.warn('[Firebase Catalog] Failed to add category:', err)
-    );
     return newCat;
   },
 
@@ -372,11 +327,12 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
   },
 
   deleteCategory: (id) => {
+    const archivedAt = new Date().toISOString();
     const next = get().categories.filter((c) => c.id !== id);
     set({ categories: next });
     writeLocalCategories(next);
-    void removeDocument(COLLECTIONS.categories, id).catch((err) =>
-      console.warn('[Firebase Catalog] Failed to delete category:', err)
+    void upsertDocument(COLLECTIONS.categories, id, { archivedAt }).catch((err) =>
+      console.error('[Firebase Catalog] Failed to archive category:', err)
     );
   },
 }));
