@@ -7,8 +7,9 @@ import { onCall, HttpsError } from 'firebase-functions/v2/https';
 
 initializeApp();
 
-const db = getFirestore();
 const REGION = 'europe-west1';
+const FIRESTORE_DATABASE_ID = 'tpvdatos';
+const db = getFirestore(FIRESTORE_DATABASE_ID);
 
 class OperationValidationError extends Error {}
 
@@ -577,7 +578,12 @@ export const migrateLegacyRealtimeData = onCall({ region: REGION }, async (reque
 });
 
 export const processPendingSale = onDocumentCreated(
-  { document: 'sales/{saleId}', region: REGION, retry: true },
+  {
+    document: 'sales/{saleId}',
+    database: FIRESTORE_DATABASE_ID,
+    region: REGION,
+    retry: true,
+  },
   async (event) => {
     const snapshot = event.data;
     if (!snapshot) return;
@@ -705,7 +711,12 @@ export const processPendingSale = onDocumentCreated(
 );
 
 export const processPendingOrder = onDocumentCreated(
-  { document: 'orders/{orderId}', region: REGION, retry: true },
+  {
+    document: 'orders/{orderId}',
+    database: FIRESTORE_DATABASE_ID,
+    region: REGION,
+    retry: true,
+  },
   async (event) => {
     const snapshot = event.data;
     if (!snapshot) return;
@@ -805,7 +816,12 @@ export const processPendingOrder = onDocumentCreated(
 );
 
 export const processInventoryAdjustment = onDocumentCreated(
-  { document: 'inventory_adjustments/{adjustmentId}', region: REGION, retry: true },
+  {
+    document: 'inventory_adjustments/{adjustmentId}',
+    database: FIRESTORE_DATABASE_ID,
+    region: REGION,
+    retry: true,
+  },
   async (event) => {
     const snapshot = event.data;
     if (!snapshot) return;

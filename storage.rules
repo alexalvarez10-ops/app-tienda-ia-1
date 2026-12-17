@@ -3,8 +3,8 @@ service firebase.storage {
   match /b/{bucket}/o {
     function admin() {
       return request.auth != null
-        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin'
-        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.active == true;
+        && firestore.get(/databases/tpvdatos/documents/users/$(request.auth.uid)).data.role == 'admin'
+        && firestore.get(/databases/tpvdatos/documents/users/$(request.auth.uid)).data.active == true;
     }
 
     match /products/{productId}/{fileName} {

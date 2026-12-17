@@ -31,12 +31,12 @@ El stock se consulta por el personal autorizado. Los cambios de inventario se re
 
 ## Configuración de Firebase
 
-La configuración del cliente tiene valores predeterminados en `src/lib/firebase/client.ts`. Para usar otro proyecto, copia `.env.example` a `.env.local` y define sus credenciales públicas `VITE_FIREBASE_*`. Configura también las variables del mismo proyecto en el entorno de despliegue. No incluyas credenciales de cuentas de servicio en variables `VITE_*`.
+La configuración del cliente tiene valores predeterminados en `src/lib/firebase/client.ts` y apunta a la base existente `tpvdatos` del proyecto `tpvtienda-98584` (ubicación `nam5`, EE. UU.). Para usar otro proyecto/base, copia `.env.example` a `.env.local` y define sus credenciales públicas `VITE_FIREBASE_*`, incluyendo `VITE_FIREBASE_DATABASE_ID`. Configura también las variables del mismo proyecto en el entorno de despliegue. No incluyas credenciales de cuentas de servicio en variables `VITE_*`.
 
 En Firebase Console:
 
 1. Habilita **Email/Password** y **Anonymous** en Authentication. Anonymous se usa únicamente para el checkout invitado.
-2. Crea Firestore en modo producción y configura Storage.
+2. Usa la base Firestore `tpvdatos` existente; `firebase.json` dirige reglas e índices a ese ID. No crees `(default)` sin cambiar también la configuración de cliente y Functions. Configura Storage.
 3. Las Cloud Functions requieren el plan **Blaze** y facturación habilitada. Usa Node.js 20 para Functions.
 4. Crea la primera cuenta de administrador en Authentication. Copia su UID y crea manualmente `users/{UID}` en Firestore con `id`, `email`, `name`, `role: "admin"`, `active: true` y `createdAt` (ISO 8601). Este paso de bootstrap se hace desde una consola administrativa confiable; no hay una función pública para elevar privilegios.
 5. Despliega las reglas, índices, Storage y Functions desde la raíz del proyecto:

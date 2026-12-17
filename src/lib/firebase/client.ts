@@ -29,6 +29,9 @@ export const firebaseConfig = {
     'https://tpvtienda-98584-default-rtdb.firebaseio.com',
 };
 
+export const FIRESTORE_DATABASE_ID =
+  import.meta.env.VITE_FIREBASE_DATABASE_ID || 'tpvdatos';
+
 const existingApp = getApps().length > 0;
 export const app: FirebaseApp = existingApp ? getApp() : initializeApp(firebaseConfig);
 export const auth: Auth = getAuth(app);
@@ -47,11 +50,11 @@ function initDb(firebaseApp: FirebaseApp): Firestore {
       }),
       ignoreUndefinedProperties: true,
       experimentalAutoDetectLongPolling: true,
-    });
+    }, FIRESTORE_DATABASE_ID);
   } catch (error) {
     const code = (error as { code?: string }).code;
     if (code === 'failed-precondition' || code === 'already-exists') {
-      return getFirestore(firebaseApp);
+      return getFirestore(firebaseApp, FIRESTORE_DATABASE_ID);
     }
     throw error;
   }
