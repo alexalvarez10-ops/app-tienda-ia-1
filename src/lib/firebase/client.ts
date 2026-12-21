@@ -30,7 +30,7 @@ export const firebaseConfig = {
 };
 
 export const FIRESTORE_DATABASE_ID =
-  import.meta.env.VITE_FIREBASE_DATABASE_ID || 'tpvdatos';
+  import.meta.env.VITE_FIREBASE_DATABASE_ID || '(default)';
 
 const existingApp = getApps().length > 0;
 export const app: FirebaseApp = existingApp ? getApp() : initializeApp(firebaseConfig);
