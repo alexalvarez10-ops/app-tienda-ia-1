@@ -141,20 +141,6 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
 
         if (cancelled) return;
 
-        for (const product of get().products) {
-          void upsertDocument(COLLECTIONS.products, product.id, product).catch((err) =>
-            console.warn('[Firebase Catalog] Failed to seed product:', err)
-          );
-        }
-        for (const category of get().categories) {
-          void upsertDocument(COLLECTIONS.categories, category.id, category).catch((err) =>
-            console.warn('[Firebase Catalog] Failed to seed category:', err)
-          );
-        }
-        void seedMissingInventoryFromProducts(get().products).catch((err) =>
-          console.warn('[Firebase Inventory] Failed to seed product inventory:', err)
-        );
-
         unsubProducts = subscribeCollection<Product>(
           COLLECTIONS.products,
           (remoteProducts) => {
@@ -163,9 +149,6 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
             );
             writeLocalProducts(sorted);
             set({ products: sorted, isSynced: true, syncError: null });
-            void seedMissingInventoryFromProducts(sorted).catch((err) =>
-              console.warn('[Firebase Inventory] Failed to seed product inventory:', err)
-            );
           },
           (err) => {
             console.warn('[Firebase Catalog] Products subscription error:', err);
