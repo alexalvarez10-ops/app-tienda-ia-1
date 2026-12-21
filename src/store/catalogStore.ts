@@ -12,38 +12,50 @@ import {
 } from '@/lib/firebase/inventory';
 import { subscribeCrossTabSync } from '@/lib/sync/broadcastSync';
 import type { Category, InventoryItem, Product } from '@/types';
+import {
+  products as initialProducts,
+  categories as initialCategories,
+} from '@/data/mockData';
 
 const LS_PRODUCTS = 'fs_admin_products';
 const LS_CATEGORIES = 'fs_admin_categories';
-const DEMO_PRODUCT_IDS = new Set(
-  Array.from({ length: 22 }, (_, index) => `prod-${String(index + 1).padStart(3, '0')}`)
-);
-const DEMO_CATEGORY_IDS = new Set(['cat-1', 'cat-2', 'cat-3', 'cat-4', 'cat-5']);
 
 function readLocalProducts(): Product[] {
   try {
     const saved = localStorage.getItem(LS_PRODUCTS);
-    if (!saved) return [];
+    if (!saved) return initialProducts;
     const parsed = JSON.parse(saved) as Product[];
-    return Array.isArray(parsed)
-      ? parsed.filter((product) => !DEMO_PRODUCT_IDS.has(product.id))
-      : [];
+    return Array.isArray(parsed) && parsed.length > 0 ? mergeInitialProducts(parsed) : initialProducts;
   } catch {
-    return [];
+    return initialProducts;
   }
 }
 
 function readLocalCategories(): Category[] {
   try {
     const saved = localStorage.getItem(LS_CATEGORIES);
-    if (!saved) return [];
+    if (!saved) return initialCategories;
     const parsed = JSON.parse(saved) as Category[];
-    return Array.isArray(parsed)
-      ? parsed.filter((category) => !DEMO_CATEGORY_IDS.has(category.id))
-      : [];
+    return Array.isArray(parsed) && parsed.length > 0 ? mergeInitialCategories(parsed) : initialCategories;
   } catch {
-    return [];
+    return initialCategories;
   }
+}
+
+function mergeInitialProducts(products: Product[]): Product[] {
+  const byId = new Map(products.map((product) => [product.id, product]));
+  for (const product of initialProducts) {
+    if (!byId.has(product.id)) byId.set(product.id, product);
+  }
+  return Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+function mergeInitialCategories(categories: Category[]): Category[] {
+  const byId = new Map(categories.map((category) => [category.id, category]));
+  for (const category of initialCategories) {
+    if (!byId.has(category.id)) byId.set(category.id, category);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.order - b.order);
 }
 
 function writeLocalProducts(products: Product[]): void {
@@ -129,21 +141,31 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
 
         if (cancelled) return;
 
+        for (const product of get().products) {
+          void upsertDocument(COLLECTIONS.products, product.id, product).catch((err) =>
+            console.warn('[Firebase Catalog] Failed to seed product:', err)
+          );
+        }
+        for (const category of get().categories) {
+          void upsertDocument(COLLECTIONS.categories, category.id, category).catch((err) =>
+            console.warn('[Firebase Catalog] Failed to seed category:', err)
+          );
+        }
+        void seedMissingInventoryFromProducts(get().products).catch((err) =>
+          console.warn('[Firebase Inventory] Failed to seed product inventory:', err)
+        );
+
         unsubProducts = subscribeCollection<Product>(
           COLLECTIONS.products,
           (remoteProducts) => {
-            if (remoteProducts.length === 0 && get().products.length > 0) {
-              set({
-                isSynced: false,
-                syncError: 'Hay datos locales pendientes de migración a Firebase.',
-              });
-              return;
-            }
-            const sorted = remoteProducts
-              .filter((product) => !product.archivedAt && !DEMO_PRODUCT_IDS.has(product.id))
-              .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            const sorted = mergeInitialProducts(
+              remoteProducts.filter((product) => !product.archivedAt)
+            );
             writeLocalProducts(sorted);
             set({ products: sorted, isSynced: true, syncError: null });
+            void seedMissingInventoryFromProducts(sorted).catch((err) =>
+              console.warn('[Firebase Inventory] Failed to seed product inventory:', err)
+            );
           },
           (err) => {
             console.warn('[Firebase Catalog] Products subscription error:', err);
@@ -154,16 +176,9 @@ export const useCatalogStore = create<CatalogStore>((set, get) => ({
         unsubCategories = subscribeCollection<Category>(
           COLLECTIONS.categories,
           (remoteCategories) => {
-            if (remoteCategories.length === 0 && get().categories.length > 0) {
-              set({
-                isSynced: false,
-                syncError: 'Hay categorías locales pendientes de migración a Firebase.',
-              });
-              return;
-            }
-            const sorted = remoteCategories
-              .filter((category) => !category.archivedAt && !DEMO_CATEGORY_IDS.has(category.id))
-              .sort((a, b) => a.order - b.order);
+            const sorted = mergeInitialCategories(
+              remoteCategories.filter((category) => !category.archivedAt)
+            );
             writeLocalCategories(sorted);
             set({ categories: sorted, isSynced: true, syncError: null });
           },
